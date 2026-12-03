@@ -24,7 +24,9 @@ function normalizePhone(v){
  return digits;
 }
 function extractPhones(text){
- return (String(text||"").match(/(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?(?:9?\d{4})[-. ]?\d{4}/g)||[]).map(normalizePhone).filter(x=>x.length>=10);
+ const raw=String(text||"");
+ const matches=raw.match(/(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?(?:9\s*)?\d{4}[-.\s]?\d{4}/g)||[];
+ return [...new Set(matches.map(normalizePhone).filter(x=>x.length===10||x.length===11||x.length===12||x.length===13))];
 }
 function parseResidentLine(line){
  const clean=normalizeImportText(line);
@@ -36,9 +38,29 @@ function parseResidentLine(line){
  const rest=normalizeImportText(m[4]||"");
  const phones=extractPhones(rest);
  const email=(rest.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)||[])[0]||"";
- const relationshipTerms=["PROPRIETÁRIO","PROPRIETÁRIA","INQUILINO","INQUILINA","ESPOSO","ESPOSA","FILHO","FILHA","MÃE","PAI","IRMÃO","IRMÃ","NETO","NETA","NOIVO","NOIVA","NAMORADO","NAMORADA","SOBRINHO","SOBRINHA","NORA","GENRO","MORADOR","MORADORA","FAMÍLIA","AMIGO","AMIGA"];
+ const relationshipTerms=["PROPRIETÁRIO","PROPRIETÁRIA","INQUILINO","INQUILINA","ESPOSO","ESPOSA","FILHO","FILHA","MÃE","PAI","IRMÃO","IRMÃ","NETO","NETA","NOIVO","NOIVA","NAMORADO","NAMORADA","SOBRINHO","SOBRINHA","NORA","GENRO","MORADOR","MORADORA","FAMÍLIA","AMIGO","AMIGA","SOGRO","SOGRA","COMPANHEIRO","COMPANHEIRA"];
  const rel=relationshipTerms.find(term=>new RegExp(`\\b${term.replace(/[ÁÉÍÓÚÃÕÇ]/g,'.')}\\b`,'i').test(rest))||"";
  return {name,block:m[2],apt:m[3],phone:phones[0]||"",phoneAlt:phones.slice(1).join(","),relationship:rel,email,street:"",quadra:""};
+}
+function parseResidentRowsFromPdfLines(lines){
+ const residents=[]; const warnings=[]; let lastResident=null;
+ for(let i=0;i<lines.length;i++){
+  const line=normalizeImportText(lines[i]);
+  if(!line)continue;
+  const normalized=normalizeOCRText(line);
+  if(/SE MUDOU|NAO MORA NINGUEM|NAO MORA|MUDOU-SE/.test(normalized)){warnings.push(line);continue;}
+  const r=parseResidentLine(line);
+  if(r){residents.push(r);lastResident=r;continue;}
+  // Fallback: some PDF generators place the contact in a separate text row.
+  // If a row is only a phone/email/relationship/date, attach the contact to the most recent resident.
+  const phones=extractPhones(line);
+  if(lastResident&&phones.length){
+    const idx=residents.length-1;
+    if(!residents[idx].phone)residents[idx]={...residents[idx],phone:phones[0],phoneAlt:phones.slice(1).join(",")};
+    else if(phones.some(p=>p!==residents[idx].phone))residents[idx]={...residents[idx],phoneAlt:[residents[idx].phoneAlt,...phones.filter(p=>p!==residents[idx].phone)].filter(Boolean).join(",")};
+  }
+ }
+ return {residents,warnings};
 }
 async function extractResidentsFromPdf(file){
  const pdfjs=await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -48,18 +70,21 @@ async function extractResidentsFromPdf(file){
  const pdf=await pdfjs.getDocument({data:buffer}).promise;
  const lines=[];
  for(let i=1;i<=pdf.numPages;i++){
-  const page=await pdf.getPage(i); const content=await page.getTextContent();
-  const items=content.items||[]; const rows=new Map();
-  items.forEach(item=>{const y=Math.round((item.transform?.[5]||0)/2)*2;if(!rows.has(y))rows.set(y,[]);rows.get(y).push(item);});
-  [...rows.entries()].sort((a,b)=>b[0]-a[0]).forEach(([,items])=>lines.push(items.sort((a,b)=>(a.transform?.[4]||0)-(b.transform?.[4]||0)).map(x=>x.str||"").join(" ")));
+  const page=await pdf.getPage(i); const content=await page.getTextContent(); const items=content.items||[];
+  const rows=[];
+  for(const item of items){
+   const y=Number(item.transform?.[5]||0); let row=rows.find(r=>Math.abs(r.y-y)<=1.5);
+   if(!row){row={y,items:[]};rows.push(row);} row.items.push(item);
+  }
+  rows.sort((a,b)=>b.y-a.y);
+  for(const row of rows){
+   row.items.sort((a,b)=>(a.transform?.[4]||0)-(b.transform?.[4]||0));
+   const text=row.items.map(x=>x.str||"").join(" ");
+   if(text.trim())lines.push(text);
+  }
  }
- const warnings=[]; const residents=[];
- lines.forEach(line=>{
-  const normalized=normalizeOCRText(line);
-  if(/SE MUDOU|NAO MORA NINGUEM|NAO MORA|MUDOU-SE/.test(normalized)){warnings.push(line);return;}
-  const r=parseResidentLine(line); if(r)residents.push(r);
- });
- return {residents,warnings,sourceLines:lines.length};
+ const parsed=parseResidentRowsFromPdfLines(lines);
+ return {residents:dedupeResidents(parsed.residents||[]),warnings:parsed.warnings||[],sourceLines:lines.length};
 }
 function parseResidentsCsv(text){
  const lines=String(text||"").split(/\r?\n/).filter(Boolean);
@@ -73,18 +98,18 @@ function parseResidentsCsv(text){
   const c=line.split(delimiter).map(normalizeImportText); const name=c[ni]||""; const normalized=normalizeOCRText(line);
   if(/SE MUDOU|NAO MORA NINGUEM|NAO MORA|MUDOU-SE/.test(normalized)){warnings.push(line);return;}
   if(!name){warnings.push(line);return;}
-  residents.push({name,block:c[bi]||"",apt:c[ai]||"",phone:(c[pi]||"").replace(/\D/g,""),relationship:c[ri]||"",email:c[ei]||"",cpf:c[ci]||"",carModel:c[mi]||"",carColor:c[coi]||"",plate:(c[pli]||"").toUpperCase(),street:"",quadra:""});
+  residents.push({name,block:c[bi]||"",apt:c[ai]||"",phone:normalizePhone(c[pi]||""),relationship:c[ri]||"",email:c[ei]||"",cpf:c[ci]||"",carModel:c[mi]||"",carColor:c[coi]||"",plate:(c[pli]||"").toUpperCase(),street:"",quadra:""});
  });
  return {residents,warnings,sourceLines:lines.length-1};
 }
 function mergeResidentRecords(list){
  const map=new Map();
  for(const r of list){
-  const key=[normalizeOCRText(r.name),normalizeOCRText(r.block),normalizeOCRText(r.apt)].join("|");
+  const key=[normalizeOCRText(r.name),normalizeOCRText(r.block).replace(/^BLOCO\s*/i,""),normalizeOCRText(r.apt).replace(/^0+/,"")].join("|");
   if(!key.replace(/\|/g,""))continue;
   const old=map.get(key);
   if(!old){map.set(key,{...r});continue;}
-  map.set(key,{...old,...r,phone:r.phone||old.phone||"",email:r.email||old.email||"",relationship:r.relationship||old.relationship||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||""});
+  map.set(key,{...old,...r,phone:r.phone||old.phone||"",phoneAlt:[old.phoneAlt,r.phoneAlt].filter(Boolean).join(","),email:r.email||old.email||"",relationship:r.relationship||old.relationship||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||""});
  }
  return [...map.values()];
 }
