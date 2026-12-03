@@ -17,6 +17,15 @@ function mergeLocalPhotos(cloud,current){const orderPhotos=new Map((current.orde
 function uid(p="id"){return p+"-"+Date.now()+"-"+Math.random().toString(36).slice(2,7)}
 function normalizeEmail(email){return String(email||"").trim().toLowerCase()}
 function normalizeImportText(v){return String(v||"").replace(/\u00a0/g," ").replace(/\s+/g," ").trim();}
+function normalizePhone(v){
+ const digits=String(v||"").replace(/\D/g,"");
+ if(!digits)return "";
+ if(digits.startsWith("55")&&digits.length>=12)return digits.slice(0,13);
+ return digits;
+}
+function extractPhones(text){
+ return (String(text||"").match(/(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?(?:9?\d{4})[-. ]?\d{4}/g)||[]).map(normalizePhone).filter(x=>x.length>=10);
+}
 function parseResidentLine(line){
  const clean=normalizeImportText(line);
  if(!clean||/^CADASTRO MORADORES/i.test(clean)||/^NOME\s+Bloco/i.test(clean)||/^BLOCO\s+\d+\s*$/i.test(clean))return null;
@@ -25,11 +34,11 @@ function parseResidentLine(line){
  const name=normalizeImportText(m[1]);
  if(!name||name.length<3||/^BLOCO$/i.test(name)||/^CAIXA$/i.test(name))return null;
  const rest=normalizeImportText(m[4]||"");
- const phones=(rest.match(/(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?9?\d{4}[-. ]?\d{4}/g)||[]).map(x=>x.replace(/\D/g,"")).filter(x=>x.length>=10);
+ const phones=extractPhones(rest);
  const email=(rest.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)||[])[0]||"";
  const relationshipTerms=["PROPRIETÁRIO","PROPRIETÁRIA","INQUILINO","INQUILINA","ESPOSO","ESPOSA","FILHO","FILHA","MÃE","PAI","IRMÃO","IRMÃ","NETO","NETA","NOIVO","NOIVA","NAMORADO","NAMORADA","SOBRINHO","SOBRINHA","NORA","GENRO","MORADOR","MORADORA","FAMÍLIA","AMIGO","AMIGA"];
  const rel=relationshipTerms.find(term=>new RegExp(`\\b${term.replace(/[ÁÉÍÓÚÃÕÇ]/g,'.')}\\b`,'i').test(rest))||"";
- return {name,block:m[2],apt:m[3],phone:phones[0]||"",relationship:rel,email,street:"",quadra:""};
+ return {name,block:m[2],apt:m[3],phone:phones[0]||"",phoneAlt:phones.slice(1).join(","),relationship:rel,email,street:"",quadra:""};
 }
 async function extractResidentsFromPdf(file){
  const pdfjs=await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -68,9 +77,18 @@ function parseResidentsCsv(text){
  });
  return {residents,warnings,sourceLines:lines.length-1};
 }
-function dedupeResidents(list){
- const seen=new Set(); return list.filter(r=>{const key=[normalizeOCRText(r.name),normalizeOCRText(r.block),normalizeOCRText(r.apt),String(r.phone||"")].join("|"); if(seen.has(key))return false;seen.add(key);return true;});
+function mergeResidentRecords(list){
+ const map=new Map();
+ for(const r of list){
+  const key=[normalizeOCRText(r.name),normalizeOCRText(r.block),normalizeOCRText(r.apt)].join("|");
+  if(!key.replace(/\|/g,""))continue;
+  const old=map.get(key);
+  if(!old){map.set(key,{...r});continue;}
+  map.set(key,{...old,...r,phone:r.phone||old.phone||"",email:r.email||old.email||"",relationship:r.relationship||old.relationship||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||""});
+ }
+ return [...map.values()];
 }
+function dedupeResidents(list){return mergeResidentRecords(list);}
 // Integração preparada para leitura inteligente de etiquetas.
 // O endpoint deve receber { image: "data:image/..." } e retornar JSON com, por exemplo:
 // { tracking, carrier, recipientName, confidence }. A chave de API fica no servidor, nunca no navegador.
@@ -454,14 +472,24 @@ function AppContent({user,onLogout}){
 }
 function confirmResidentImport(){
  const preview=residentImportPreview; if(!preview?.residents?.length)return;
- const residents=preview.residents.map(r=>({...r,id:uid("mor")}));
+ const incoming=mergeResidentRecords(preview.residents);
  setData(d=>{
-  const existing=new Map(d.residents.map(r=>[[normalizeOCRText(r.name),normalizeOCRText(r.block),normalizeOCRText(r.apt)].join("|"),r]));
-  const merged=[...d.residents];
-  residents.forEach(r=>{const key=[normalizeOCRText(r.name),normalizeOCRText(r.block),normalizeOCRText(r.apt)].join("|");const old=existing.get(key);if(old){merged[merged.findIndex(x=>x.id===old.id)]={...old,...r,id:old.id,phone:r.phone||old.phone||""};}else merged.push(r);});
+  const byKey=new Map();
+  const merged=[];
+  for(const old of d.residents||[]){
+   const key=[normalizeOCRText(old.name),normalizeOCRText(old.block),normalizeOCRText(old.apt)].join("|");
+   if(!byKey.has(key)){byKey.set(key,merged.length);merged.push({...old});}
+   else{const idx=byKey.get(key);merged[idx]={...merged[idx],...old,phone:old.phone||merged[idx].phone||"",email:old.email||merged[idx].email||"",cpf:old.cpf||merged[idx].cpf||"",carModel:old.carModel||merged[idx].carModel||"",carColor:old.carColor||merged[idx].carColor||"",plate:old.plate||merged[idx].plate||""};}
+  }
+  let updated=0,added=0;
+  for(const r of incoming){
+   const key=[normalizeOCRText(r.name),normalizeOCRText(r.block),normalizeOCRText(r.apt)].join("|");
+   if(byKey.has(key)){const idx=byKey.get(key);const old=merged[idx];const next={...old,...r,id:old.id,phone:r.phone||old.phone||"",email:r.email||old.email||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||""};if(JSON.stringify(next)!==JSON.stringify(old))updated++;merged[idx]=next;}
+   else{const item={...r,id:uid("mor")};byKey.set(key,merged.length);merged.push(item);added++;}
+  }
   return {...d,residents:merged};
  });
- setResidentImportPreview(null);setShowResidentImport(false);notify(`${residents.length} moradores confirmados e importados no The Door.`);
+ setResidentImportPreview(null);setShowResidentImport(false);notify(`Importação concluída: ${incoming.length} registros analisados. Duplicados consolidados e telefones preenchidos quando encontrados no PDF.`);
 }
  function addOrder(o){
   const {notificationChoice="later",...orderFields}=o;
