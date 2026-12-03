@@ -25,7 +25,7 @@ function normalizePhone(v){
 }
 function extractPhones(text){
  const raw=String(text||"");
- const matches=raw.match(/(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?(?:9\s*)?\d{4}[-.\s]?\d{4}/g)||[];
+ const matches=raw.match(/(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?(?:9\s*)?\d{4,5}[-.\s]?\d{4,5}/g)||[];
  return [...new Set(matches.map(normalizePhone).filter(x=>x.length===10||x.length===11||x.length===12||x.length===13))];
 }
 function parseResidentLine(line){
@@ -44,20 +44,41 @@ function parseResidentLine(line){
 }
 function parseResidentRowsFromPdfLines(lines){
  const residents=[]; const warnings=[]; let lastResident=null;
+ const isResidentLine=(value)=>!!parseResidentLine(value);
+ const attachPhones=(target,phones)=>{
+  if(!target||!phones?.length)return;
+  const idx=residents.findIndex(x=>x===target);
+  if(idx<0)return;
+  const unique=[...new Set(phones.map(normalizePhone).filter(Boolean))];
+  const existing=[target.phone,...String(target.phoneAlt||"").split(",")].map(normalizePhone).filter(Boolean);
+  const merged=[...new Set([...existing,...unique])];
+  if(!target.phone)target.phone=merged[0]||"";
+  target.phoneAlt=merged.filter(p=>p!==target.phone).join(",");
+ };
  for(let i=0;i<lines.length;i++){
   const line=normalizeImportText(lines[i]);
   if(!line)continue;
   const normalized=normalizeOCRText(line);
   if(/SE MUDOU|NAO MORA NINGUEM|NAO MORA|MUDOU-SE/.test(normalized)){warnings.push(line);continue;}
   const r=parseResidentLine(line);
-  if(r){residents.push(r);lastResident=r;continue;}
-  // Fallback: some PDF generators place the contact in a separate text row.
-  // If a row is only a phone/email/relationship/date, attach the contact to the most recent resident.
+  if(r){
+   residents.push(r); lastResident=r;
+   // Some exports wrap the contact into the next one or two visual rows.
+   for(let j=i+1;j<=Math.min(i+2,lines.length-1);j++){
+    const next=normalizeImportText(lines[j]);
+    if(!next||isResidentLine(next))break;
+    const nextNormalized=normalizeOCRText(next);
+    if(/^(BLOCO\s+\d+|NOME\b|CADASTRO MORADORES\b)/.test(nextNormalized))break;
+    const phones=extractPhones(next);
+    if(phones.length){attachPhones(lastResident,phones);continue;}
+    if(/^[\s/;,-]*(PROPRIETARI|INQUILIN|ESPOS|FILH|MAE|PAI|IRMA|MORADOR|COMPANHEIR)/i.test(next))continue;
+    if(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(next))continue;
+   }
+   continue;
+  }
   const phones=extractPhones(line);
   if(lastResident&&phones.length){
-    const idx=residents.length-1;
-    if(!residents[idx].phone)residents[idx]={...residents[idx],phone:phones[0],phoneAlt:phones.slice(1).join(",")};
-    else if(phones.some(p=>p!==residents[idx].phone))residents[idx]={...residents[idx],phoneAlt:[residents[idx].phoneAlt,...phones.filter(p=>p!==residents[idx].phone)].filter(Boolean).join(",")};
+   attachPhones(lastResident,phones);
   }
  }
  return {residents,warnings};
@@ -102,10 +123,16 @@ function parseResidentsCsv(text){
  });
  return {residents,warnings,sourceLines:lines.length-1};
 }
+function residentImportKey(r){
+ const name=normalizeOCRText(r?.name);
+ const block=normalizeOCRText(r?.block).replace(/^BLOCO\s*/i,"");
+ const apt=normalizeOCRText(r?.apt).replace(/^0+/,"");
+ return [name,block,apt].join("|");
+}
 function mergeResidentRecords(list){
  const map=new Map();
  for(const r of list){
-  const key=[normalizeOCRText(r.name),normalizeOCRText(r.block).replace(/^BLOCO\s*/i,""),normalizeOCRText(r.apt).replace(/^0+/,"")].join("|");
+  const key=residentImportKey(r);
   if(!key.replace(/\|/g,""))continue;
   const old=map.get(key);
   if(!old){map.set(key,{...r});continue;}
@@ -502,14 +529,14 @@ function confirmResidentImport(){
   const byKey=new Map();
   const merged=[];
   for(const old of d.residents||[]){
-   const key=[normalizeOCRText(old.name),normalizeOCRText(old.block),normalizeOCRText(old.apt)].join("|");
+   const key=residentImportKey(old);
    if(!byKey.has(key)){byKey.set(key,merged.length);merged.push({...old});}
    else{const idx=byKey.get(key);merged[idx]={...merged[idx],...old,phone:old.phone||merged[idx].phone||"",email:old.email||merged[idx].email||"",cpf:old.cpf||merged[idx].cpf||"",carModel:old.carModel||merged[idx].carModel||"",carColor:old.carColor||merged[idx].carColor||"",plate:old.plate||merged[idx].plate||""};}
   }
   let updated=0,added=0;
   for(const r of incoming){
-   const key=[normalizeOCRText(r.name),normalizeOCRText(r.block),normalizeOCRText(r.apt)].join("|");
-   if(byKey.has(key)){const idx=byKey.get(key);const old=merged[idx];const next={...old,...r,id:old.id,phone:r.phone||old.phone||"",email:r.email||old.email||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||""};if(JSON.stringify(next)!==JSON.stringify(old))updated++;merged[idx]=next;}
+   const key=residentImportKey(r);
+   if(byKey.has(key)){const idx=byKey.get(key);const old=merged[idx];const next={...old,...r,id:old.id,phone:r.phone||old.phone||"",phoneAlt:[old.phoneAlt,r.phoneAlt].filter(Boolean).join(","),email:r.email||old.email||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||""};if(JSON.stringify(next)!==JSON.stringify(old))updated++;merged[idx]=next;}
    else{const item={...r,id:uid("mor")};byKey.set(key,merged.length);merged.push(item);added++;}
   }
   return {...d,residents:merged};
