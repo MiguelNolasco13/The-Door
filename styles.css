@@ -562,3 +562,6 @@ nav button.active{
 .bottom-nav-icon{position:relative;display:inline-flex;align-items:center;justify-content:center}
 .bottom-notification-count{position:absolute;top:-9px;right:-14px;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#d91c2b;color:#fff;border:2px solid #171613;font-size:10px;font-weight:900;display:inline-flex;align-items:center;justify-content:center;line-height:1;box-shadow:0 1px 5px #0008}
 @media(max-width:700px){.resident-block-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.resident-block-summary{padding:13px}.resident-block-summary-head strong{font-size:24px}}
+.form-section-title{margin:12px 0 2px;font-size:13px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:#e7bd58}
+.form-grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media (max-width:560px){.form-grid-2{grid-template-columns:1fr}}
