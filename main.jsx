@@ -2,7 +2,8 @@ import React,{useEffect,useMemo,useRef,useState} from "react";
 import {createRoot} from "react-dom/client";
 import { onAuthStateChanged, signInWithPopup, GoogleAuthProvider, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from "firebase/auth";
 import { doc, getDoc, onSnapshot, setDoc, serverTimestamp, collection, getDocs, addDoc, updateDoc, deleteDoc, query, orderBy, limit } from "firebase/firestore";
-import { auth, db } from "./firebase.js";
+import { ref as storageRef, uploadString, getDownloadURL } from "firebase/storage";
+import { auth, db, storage } from "./firebase.js";
 import QRCode from "qrcode";
 import {Html5Qrcode,Html5QrcodeSupportedFormats} from "html5-qrcode";
 import {PackagePlus,ScanLine,Users,History,Truck,MapPin,Trash2,Send,Search,Home,LogOut,Plus,CheckCircle2,Clock,ChevronRight,Pencil,UserPlus,MessageSquare,Building2,ShieldCheck,Wallet,CalendarDays,RefreshCw,Mail,Menu,X,Upload} from "lucide-react";
@@ -10,24 +11,22 @@ import "./styles.css";
 import brandIcon from "./the-door-icon.png";
 
 const initial={residents:[],couriers:[],orders:[],correspondences:[]};
-// Fotos ficam locais nesta primeira etapa: Firestore não é armazenamento de imagens e cada documento tem limite de 1 MiB.
-function stripPhotos(value){return {residents:value.residents||[],couriers:value.couriers||[],orders:(value.orders||[]).map(({photo,...order})=>order),correspondences:(value.correspondences||[]).map(({photo,...correspondence})=>correspondence)};}
-function mergeLocalPhotos(cloud,current){const orderPhotos=new Map((current.orders||[]).filter(o=>o.photo).map(o=>[o.id,o.photo]));const correspondencePhotos=new Map((current.correspondences||[]).filter(c=>c.photo).map(c=>[c.id,c.photo]));return {...cloud,orders:(cloud.orders||[]).map(o=>orderPhotos.has(o.id)?{...o,photo:orderPhotos.get(o.id)}:o),correspondences:(cloud.correspondences||[]).map(c=>correspondencePhotos.has(c.id)?{...c,photo:correspondencePhotos.get(c.id)}:c)};}
+// Mantém no Firestore apenas URLs do Firebase Storage; data URLs locais não são persistidas.
+function stripPhotos(value){const keepRemote=(item)=>{const {photo,...rest}=item||{};return photo&&/^https?:\/\//i.test(photo)?{...rest,photo}:rest;};return {residents:value.residents||[],couriers:value.couriers||[],orders:(value.orders||[]).map(keepRemote),correspondences:(value.correspondences||[]).map(keepRemote)};}
+function mergeLocalPhotos(cloud,current){return {...cloud,orders:(cloud.orders||[]).map(o=>o.photo?o:((current.orders||[]).find(x=>x.id===o.id&&x.photo)?{...o,photo:(current.orders||[]).find(x=>x.id===o.id).photo}:o)),correspondences:(cloud.correspondences||[]).map(c=>c.photo?c:((current.correspondences||[]).find(x=>x.id===c.id&&x.photo)?{...c,photo:(current.correspondences||[]).find(x=>x.id===c.id).photo}:c))};}
+async function persistPhoto(dataUrl,condominioId,category,itemId){if(!dataUrl)return "";if(/^https?:\/\//i.test(dataUrl))return dataUrl;if(!storage)throw new Error("FIREBASE_STORAGE_NOT_CONFIGURED");const path=`condominios/${condominioId}/${category}/${itemId}.jpg`;const target=storageRef(storage,path);await uploadString(target,dataUrl,"data_url",{contentType:"image/jpeg"});return await getDownloadURL(target);}
+
 
 function uid(p="id"){return p+"-"+Date.now()+"-"+Math.random().toString(36).slice(2,7)}
 function normalizeEmail(email){return String(email||"").trim().toLowerCase()}
 function normalizeImportText(v){return String(v||"").replace(/\u00a0/g," ").replace(/\s+/g," ").trim();}
-function normalizePhone(v){
- const digits=String(v||"").replace(/\D/g,"");
- if(!digits)return "";
- if(digits.startsWith("55")&&digits.length>=12)return digits.slice(0,13);
- return digits;
-}
+function normalizePhone(v){let digits=String(v||"").replace(/\D/g,"");if(!digits)return "";if(digits.startsWith("00"))digits=digits.slice(2);if(digits.startsWith("55")&&digits.length>=12)digits=digits.slice(0,13);return digits;}
 function extractPhones(text){
  const raw=String(text||"");
- const matches=raw.match(/(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?(?:9\s*)?\d{4,5}[-.\s]?\d{4,5}/g)||[];
- return [...new Set(matches.map(normalizePhone).filter(x=>x.length===10||x.length===11||x.length===12||x.length===13))];
+ const matches=raw.match(/(?:\+?55[\s().-]*)?(?:\(?\d{2}\)?[\s().-]*)?(?:9[\s.-]*)?\d{4,5}[\s.-]?\d{4,5}/g)||[];
+ return [...new Set(matches.map(normalizePhone).filter(x=>(x.length===10||x.length===11||x.length===12||x.length===13)&&!/^\d{8,9}$/.test(x)))];
 }
+function residentImportKey(r){const name=normalizeOCRText(r?.name);const block=normalizeOCRText(r?.block).replace(/^BLOCO\s*/i,"").replace(/^0+/,"");const apt=normalizeOCRText(r?.apt).replace(/^0+/,"");return [name,block,apt].join("|");}
 function parseResidentLine(line){
  const clean=normalizeImportText(line);
  if(!clean||/^CADASTRO MORADORES/i.test(clean)||/^NOME\s+Bloco/i.test(clean)||/^BLOCO\s+\d+\s*$/i.test(clean))return null;
@@ -43,43 +42,20 @@ function parseResidentLine(line){
  return {name,block:m[2],apt:m[3],phone:phones[0]||"",phoneAlt:phones.slice(1).join(","),relationship:rel,email,street:"",quadra:""};
 }
 function parseResidentRowsFromPdfLines(lines){
- const residents=[]; const warnings=[]; let lastResident=null;
- const isResidentLine=(value)=>!!parseResidentLine(value);
- const attachPhones=(target,phones)=>{
-  if(!target||!phones?.length)return;
-  const idx=residents.findIndex(x=>x===target);
-  if(idx<0)return;
-  const unique=[...new Set(phones.map(normalizePhone).filter(Boolean))];
-  const existing=[target.phone,...String(target.phoneAlt||"").split(",")].map(normalizePhone).filter(Boolean);
-  const merged=[...new Set([...existing,...unique])];
-  if(!target.phone)target.phone=merged[0]||"";
-  target.phoneAlt=merged.filter(p=>p!==target.phone).join(",");
- };
+ const residents=[];const warnings=[];
  for(let i=0;i<lines.length;i++){
-  const line=normalizeImportText(lines[i]);
-  if(!line)continue;
+  const line=normalizeImportText(lines[i]);if(!line)continue;
   const normalized=normalizeOCRText(line);
   if(/SE MUDOU|NAO MORA NINGUEM|NAO MORA|MUDOU-SE/.test(normalized)){warnings.push(line);continue;}
-  const r=parseResidentLine(line);
-  if(r){
-   residents.push(r); lastResident=r;
-   // Some exports wrap the contact into the next one or two visual rows.
-   for(let j=i+1;j<=Math.min(i+2,lines.length-1);j++){
-    const next=normalizeImportText(lines[j]);
-    if(!next||isResidentLine(next))break;
-    const nextNormalized=normalizeOCRText(next);
-    if(/^(BLOCO\s+\d+|NOME\b|CADASTRO MORADORES\b)/.test(nextNormalized))break;
-    const phones=extractPhones(next);
-    if(phones.length){attachPhones(lastResident,phones);continue;}
-    if(/^[\s/;,-]*(PROPRIETARI|INQUILIN|ESPOS|FILH|MAE|PAI|IRMA|MORADOR|COMPANHEIR)/i.test(next))continue;
-    if(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(next))continue;
-   }
-   continue;
+  const r=parseResidentLine(line);if(!r)continue;
+  // Só considera continuação imediatamente adjacente, nunca carrega telefone entre moradores/páginas.
+  const next=normalizeImportText(lines[i+1]||"");
+  if(next&&!/\bBLOCO\s+\d+/i.test(next)&&!/CADASTRO|VEICULO|PLACA|TAG|E-?MAIL|VISITANTE/i.test(normalizeOCRText(next))){
+   const extra=extractPhones(next);
+   const letters=normalizeOCRText(next).replace(/\d/g,"").trim();
+   if(extra.length&&letters.length<=22){r.phone=r.phone||extra[0];r.phoneAlt=[r.phoneAlt,...extra.filter(x=>x!==r.phone)].filter(Boolean).join(",");i++;}
   }
-  const phones=extractPhones(line);
-  if(lastResident&&phones.length){
-   attachPhones(lastResident,phones);
-  }
+  residents.push(r);
  }
  return {residents,warnings};
 }
@@ -105,7 +81,7 @@ async function extractResidentsFromPdf(file){
   }
  }
  const parsed=parseResidentRowsFromPdfLines(lines);
- return {residents:dedupeResidents(parsed.residents||[]),warnings:parsed.warnings||[],sourceLines:lines.length};
+ return {residents:parsed.residents||[],warnings:parsed.warnings||[],sourceLines:lines.length};
 }
 function parseResidentsCsv(text){
  const lines=String(text||"").split(/\r?\n/).filter(Boolean);
@@ -123,20 +99,11 @@ function parseResidentsCsv(text){
  });
  return {residents,warnings,sourceLines:lines.length-1};
 }
-function residentImportKey(r){
- const name=normalizeOCRText(r?.name);
- const block=normalizeOCRText(r?.block).replace(/^BLOCO\s*/i,"");
- const apt=normalizeOCRText(r?.apt).replace(/^0+/,"");
- return [name,block,apt].join("|");
-}
 function mergeResidentRecords(list){
  const map=new Map();
- for(const r of list){
-  const key=residentImportKey(r);
-  if(!key.replace(/\|/g,""))continue;
-  const old=map.get(key);
+ for(const r of list){const key=residentImportKey(r);if(!key.replace(/\|/g,""))continue;const old=map.get(key);
   if(!old){map.set(key,{...r});continue;}
-  map.set(key,{...old,...r,phone:r.phone||old.phone||"",phoneAlt:[old.phoneAlt,r.phoneAlt].filter(Boolean).join(","),email:r.email||old.email||"",relationship:r.relationship||old.relationship||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||""});
+  map.set(key,{...old,...Object.fromEntries(Object.entries(r).filter(([k,v])=>v!==""&&v!==null&&v!==undefined)),phone:r.phone||old.phone||"",phoneAlt:[old.phoneAlt,r.phoneAlt].filter(Boolean).join(","),email:r.email||old.email||"",relationship:r.relationship||old.relationship||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||""});
  }
  return [...map.values()];
 }
@@ -519,33 +486,24 @@ function AppContent({user,onLogout}){
   const residents=dedupeResidents(result.residents||[]);
   if(!residents.length){notify("Nenhum morador válido foi encontrado no arquivo.");return;}
   const blocks={}; residents.forEach(r=>{const key=String(r.block||"Não informado").trim()||"Não informado";blocks[key]=(blocks[key]||0)+1;});
-  setResidentImportPreview({fileName:file.name,residents,warnings:result.warnings||[],sourceLines:result.sourceLines||0,blocks});
+  setResidentImportPreview({fileName:file.name,residents,warnings:result.warnings||[],sourceLines:result.sourceLines||0,blocks,withPhone:residents.filter(r=>r.phone).length,withoutPhone:residents.filter(r=>!r.phone).length,duplicatesRemoved:(result.residents||[]).length-residents.length});
  }catch(e){console.error(e);notify("Não foi possível ler o arquivo. Use o PDF original ou um CSV com Nome, Bloco, Apartamento e Contato.");}
 }
 function confirmResidentImport(){
- const preview=residentImportPreview; if(!preview?.residents?.length)return;
+ const preview=residentImportPreview;if(!preview?.residents?.length)return;
  const incoming=mergeResidentRecords(preview.residents);
- setData(d=>{
-  const byKey=new Map();
-  const merged=[];
-  for(const old of d.residents||[]){
-   const key=residentImportKey(old);
-   if(!byKey.has(key)){byKey.set(key,merged.length);merged.push({...old});}
-   else{const idx=byKey.get(key);merged[idx]={...merged[idx],...old,phone:old.phone||merged[idx].phone||"",email:old.email||merged[idx].email||"",cpf:old.cpf||merged[idx].cpf||"",carModel:old.carModel||merged[idx].carModel||"",carColor:old.carColor||merged[idx].carColor||"",plate:old.plate||merged[idx].plate||""};}
-  }
+ setData(d=>{const byKey=new Map();const merged=[];
+  for(const old of d.residents||[]){const key=residentImportKey(old);if(!key.replace(/\|/g,""))continue;if(!byKey.has(key)){byKey.set(key,merged.length);merged.push({...old});}else{const idx=byKey.get(key),base=merged[idx];merged[idx]={...base,...old,phone:old.phone||base.phone||"",phoneAlt:old.phoneAlt||base.phoneAlt||"",email:old.email||base.email||"",cpf:old.cpf||base.cpf||"",carModel:old.carModel||base.carModel||"",carColor:old.carColor||base.carColor||"",plate:old.plate||base.plate||"",street:old.street||base.street||"",quadra:old.quadra||base.quadra||""};}}
   let updated=0,added=0;
-  for(const r of incoming){
-   const key=residentImportKey(r);
-   if(byKey.has(key)){const idx=byKey.get(key);const old=merged[idx];const next={...old,...r,id:old.id,phone:r.phone||old.phone||"",phoneAlt:[old.phoneAlt,r.phoneAlt].filter(Boolean).join(","),email:r.email||old.email||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||""};if(JSON.stringify(next)!==JSON.stringify(old))updated++;merged[idx]=next;}
-   else{const item={...r,id:uid("mor")};byKey.set(key,merged.length);merged.push(item);added++;}
-  }
-  return {...d,residents:merged};
- });
- setResidentImportPreview(null);setShowResidentImport(false);notify(`Importação concluída: ${incoming.length} registros analisados. Duplicados consolidados e telefones preenchidos quando encontrados no PDF.`);
+  for(const r of incoming){const key=residentImportKey(r);if(byKey.has(key)){const idx=byKey.get(key),old=merged[idx];const next={...old,...Object.fromEntries(Object.entries(r).filter(([k,v])=>v!==""&&v!==null&&v!==undefined)),id:old.id,phone:r.phone||old.phone||"",phoneAlt:r.phoneAlt||old.phoneAlt||"",email:r.email||old.email||"",cpf:r.cpf||old.cpf||"",carModel:r.carModel||old.carModel||"",carColor:r.carColor||old.carColor||"",plate:r.plate||old.plate||"",street:r.street||old.street||"",quadra:r.quadra||old.quadra||""};if(JSON.stringify(next)!==JSON.stringify(old))updated++;merged[idx]=next;}else{const item={...r,id:uid("mor")};byKey.set(key,merged.length);merged.push(item);added++;}}
+  return {...d,residents:merged};});
+ setResidentImportPreview(null);setShowResidentImport(false);notify(`Importação concluída: ${incoming.length} registros analisados. Telefones encontrados: ${preview.withPhone||0}; sem telefone no arquivo: ${preview.withoutPhone||0}. Dados existentes preservados quando o PDF estava vazio.`);
 }
- function addOrder(o){
+ async function addOrder(o){
   const {notificationChoice="later",...orderFields}=o;
-  const newOrder={...orderFields,id:uid("enc"),code:"TD-"+Math.random().toString(36).slice(2,8).toUpperCase(),status:"Pendente",receivedAt:new Date().toISOString(),notificationStatus:"pending",identificationStatus:o.identificationStatus||"pending"};
+  const newId=uid("enc");
+  const photo=await persistPhoto(orderFields.photo,tenantId,"encomendas",newId);
+  const newOrder={...orderFields,photo,id:newId,code:"TD-"+Math.random().toString(36).slice(2,8).toUpperCase(),status:"Pendente",receivedAt:new Date().toISOString(),notificationStatus:"pending",identificationStatus:o.identificationStatus||"pending"};
   setData(d=>({...d,orders:[newOrder,...d.orders]}));
   setShowAdd(false);
   setTab("pending");
@@ -672,7 +630,7 @@ function confirmResidentImport(){
   openWhatsApp(r.phone,msg);
  }
   function sendPickupConfirmation(o,method){setPickupReceiptOrders([{...o,pickupMethod:method||o.pickupMethod||"manual"}]);}
- function addCorrespondence(c){const item={...c,id:uid("cor"),status:"Pendente",receivedAt:new Date().toISOString(),residentId:"",residentName:"",address:"",identificationStatus:"pending"};setData(d=>({...d,correspondences:[item,...d.correspondences]}));setShowCorrespondence(false);setTab("correspondence");notify("Correspondência enviada para Pendências. A identificação será feita automaticamente.")}
+ async function addCorrespondence(c){const id=uid("cor");const photo=await persistPhoto(c.photo,tenantId,"correspondencias",id);const item={...c,photo,id,status:"Pendente",receivedAt:new Date().toISOString(),residentId:"",residentName:"",address:"",identificationStatus:"pending"};setData(d=>({...d,correspondences:[item,...d.correspondences]}));setShowCorrespondence(false);setTab("correspondence");notify("Correspondência salva com foto na nuvem e enviada para Pendências.")}
  function deliverCorrespondence(id){setData(d=>({...d,correspondences:d.correspondences.map(c=>c.id===id?{...c,status:"Entregue",deliveredAt:new Date().toISOString()}:c)}));notify("Correspondência marcada como entregue.")}
  function removeCorrespondence(id){if(confirm("Excluir esta correspondência?"))setData(d=>({...d,correspondences:d.correspondences.filter(c=>c.id!==id)}))}
  if(cloudError&&!cloudReady)return <div className="auth-screen"><div className="auth-card"><img src={brandIcon} alt="Logo The Door"/><h1>The Door</h1><p>{cloudError}</p><button className="primary wide" onClick={()=>signOut(auth)}>Sair</button></div></div>;
@@ -755,12 +713,14 @@ function AddOrder({data,onClose,onSave}){
    setPhoto(canvas.toDataURL("image/jpeg",0.78));
   }catch{setError("Não foi possível carregar a foto. Tente novamente.")}
  }
- function save(){
+ async function save(){
   if(!photo){setError("Tire a foto da etiqueta para receber a encomenda.");return}
-  setBusy(true);
-  onSave({residentId:"",courier:"",tracking:"",description:"",observations:"",notificationChoice:"later",messageTemplate:"Olá, {morador}! Sua encomenda {codigo} está disponível para retirada na portaria. Informe o código {rastreio} ao atendente. Obrigado!",photo,residentName:"",address:"",identificationStatus:"pending"});
-  setBusy(false);
+  setBusy(true);setError("");
+  try{await onSave({residentId:"",courier:"",tracking:"",description:"",observations:"",notificationChoice:"later",messageTemplate:"Olá, {morador}! Sua encomenda {codigo} está disponível para retirada na portaria. Informe o código {rastreio} ao atendente. Obrigado!",photo,residentName:"",address:"",identificationStatus:"pending"});}
+  catch(e){console.error(e);setError(e.code==="storage/unauthorized"?"O Firebase Storage bloqueou o envio. Publique as regras de Storage fornecidas no ZIP.":"Não foi possível salvar a foto na nuvem. Confira se o Firebase Storage está ativado.");}
+  finally{setBusy(false)}
  }
+
  return <Modal title="Receber encomenda" onClose={onClose}><div className="form">
   <p className="hint">Tire somente a foto da etiqueta. A encomenda será enviada para <strong>Pendências</strong> e a identificação será feita lá.</p>
   <label>Foto da encomenda / etiqueta<input type="file" accept="image/*" capture="environment" onChange={e=>handlePhoto(e.target.files?.[0])}/></label>
@@ -839,7 +799,7 @@ function CorrespondenceForm({data,onClose,onSave}){
   try{const dataUrl=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file)});const img=await new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve(image);image.onerror=reject;image.src=dataUrl});const max=1280,scale=Math.min(1,max/Math.max(img.width,img.height));const canvas=document.createElement("canvas");canvas.width=Math.round(img.width*scale);canvas.height=Math.round(img.height*scale);canvas.getContext("2d").drawImage(img,0,0,canvas.width,canvas.height);setPhoto(canvas.toDataURL("image/jpeg",0.78));}
   catch{setError("Não foi possível carregar a foto. Tente novamente.")}
  }
- function save(){if(!photo){setError("Tire a foto da correspondência para continuar.");return}setBusy(true);onSave({photo,type:"Carta",sender:"",tracking:"",observations:"",residentId:"",residentName:"",address:""});setBusy(false)}
+ async function save(){if(!photo){setError("Tire a foto da correspondência para continuar.");return}setBusy(true);setError("");try{await onSave({photo,type:"Carta",sender:"",tracking:"",observations:"",residentId:"",residentName:"",address:""});}catch(e){console.error(e);setError(e.code==="storage/unauthorized"?"O Firebase Storage bloqueou o envio. Publique as regras de Storage fornecidas no ZIP.":"Não foi possível salvar a foto na nuvem. Confira se o Firebase Storage está ativado.");}finally{setBusy(false)}}
  return <Modal title="Receber correspondência" onClose={onClose}><div className="form"><p className="hint">Tire somente a foto da correspondência. Ela irá para <strong>Pendências</strong> e o The Door fará a leitura da etiqueta automaticamente.</p><label>Foto da correspondência / etiqueta<input type="file" accept="image/*" capture="environment" onChange={e=>handlePhoto(e.target.files?.[0])}/></label>{photo&&<div className="ai-label-panel"><img src={photo} alt="Prévia da correspondência"/><div className="ai-label-status">Foto pronta. Ao confirmar, a correspondência vai para Pendências.</div></div>}{error&&<p className="hint">{error}</p>}<button className="primary wide" disabled={!photo||busy} onClick={save}>{busy?"Salvando...":"Enviar para Pendências"}</button></div></Modal>
 }
 function ResidentImportModal({onClose,onImport}){
@@ -851,6 +811,7 @@ function ResidentImportPreview({preview,onClose,onConfirm}){
  const blockEntries=Object.entries(preview.blocks||{}).sort((a,b)=>String(a[0]).localeCompare(String(b[0]),"pt-BR",{numeric:true}));
  return <Modal title="Pré-visualização da importação" onClose={onClose}><div className="form">
   <div className="import-summary"><div className="import-total"><strong>{preview.residents.length}</strong><span>moradores encontrados</span></div><div className="import-source"><b>{preview.fileName}</b><small>{preview.sourceLines||0} linhas analisadas</small></div></div>
+  <div className="import-summary"><div className="import-total"><strong>{preview.withPhone||0}</strong><span>com WhatsApp encontrado</span></div><div className="import-total"><strong>{preview.withoutPhone||0}</strong><span>sem telefone no PDF</span></div><div className="import-total"><strong>{preview.duplicatesRemoved||0}</strong><span>duplicidades consolidadas</span></div></div>
   <div className="import-blocks"><b>Distribuição por bloco</b>{blockEntries.length?blockEntries.map(([block,count])=><div className="import-block-row" key={block}><span>Bloco {block}</span><strong>{count}</strong></div>):<small>Nenhum bloco identificado.</small>}</div>
   {preview.warnings?.length>0&&<div className="import-warning"><b>⚠ {preview.warnings.length} linha(s) precisam de atenção</b><small>Foram encontradas linhas com observações como “se mudou”, “não mora” ou dados incompletos. Elas não serão gravadas automaticamente.</small><details><summary>Ver linhas ignoradas</summary><div className="import-warning-list">{preview.warnings.slice(0,30).map((line,i)=><div key={i}>{line}</div>)}{preview.warnings.length>30&&<small>... e mais {preview.warnings.length-30} linha(s)</small>}</div></details></div>}
   <div className="import-actions"><button onClick={onClose}>Cancelar</button><button className="primary" onClick={onConfirm}>Confirmar importação</button></div>
