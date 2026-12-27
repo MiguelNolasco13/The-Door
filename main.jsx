@@ -1,7 +1,7 @@
 import React,{useEffect,useMemo,useRef,useState} from "react";
 import {createRoot} from "react-dom/client";
 import { onAuthStateChanged, signInWithPopup, GoogleAuthProvider, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from "firebase/auth";
-import { doc, getDoc, onSnapshot, setDoc, serverTimestamp, collection, getDocs, addDoc, updateDoc, deleteDoc, query, orderBy, limit, increment, runTransaction } from "firebase/firestore";
+import { doc, getDoc, onSnapshot, setDoc, serverTimestamp, collection, getDocs, addDoc, updateDoc, deleteDoc, query, orderBy, limit, where } from "firebase/firestore";
 import { ref as storageRef, uploadString, getDownloadURL } from "firebase/storage";
 import { auth, db, storage } from "./firebase.js";
 import QRCode from "qrcode";
@@ -11,30 +11,10 @@ import "./styles.css";
 import brandIcon from "./the-door-icon.png";
 
 const initial={residents:[],couriers:[],orders:[],correspondences:[]};
-// Mantém o conteúdo das fotos em documentos separados e somente referências no documento principal.
-const PHOTO_PREFIX="firestore-photo:";
-function stripPhotos(value){const keep=(item)=>{const {photo,photoRef,...rest}=item||{};if(photoRef)return {...rest,photo:photoRef};return photo&&( /^https?:\/\//i.test(photo)||String(photo).startsWith(PHOTO_PREFIX))?{...rest,photo}:rest;};return {residents:value.residents||[],couriers:value.couriers||[],orders:(value.orders||[]).map(keep),correspondences:(value.correspondences||[]).map(keep)};}
+// Mantém no Firestore apenas URLs do Firebase Storage; data URLs locais não são persistidas.
+function stripPhotos(value){const keepRemote=(item)=>{const {photo,...rest}=item||{};return photo&&/^https?:\/\//i.test(photo)?{...rest,photo}:rest;};return {residents:value.residents||[],couriers:value.couriers||[],orders:(value.orders||[]).map(keepRemote),correspondences:(value.correspondences||[]).map(keepRemote)};}
 function mergeLocalPhotos(cloud,current){return {...cloud,orders:(cloud.orders||[]).map(o=>o.photo?o:((current.orders||[]).find(x=>x.id===o.id&&x.photo)?{...o,photo:(current.orders||[]).find(x=>x.id===o.id).photo}:o)),correspondences:(cloud.correspondences||[]).map(c=>c.photo?c:((current.correspondences||[]).find(x=>x.id===c.id&&x.photo)?{...c,photo:(current.correspondences||[]).find(x=>x.id===c.id).photo}:c))};}
-async function compressPhoto(dataUrl,maxBytes=150*1024){
- if(!dataUrl||!String(dataUrl).startsWith("data:image/"))return dataUrl;
- const img=new Image();img.src=dataUrl;await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=reject;});
- const canvas=document.createElement("canvas");let w=img.naturalWidth||img.width,h=img.naturalHeight||img.height;const scale=Math.min(1,1600/Math.max(w,h));w=Math.max(1,Math.round(w*scale));h=Math.max(1,Math.round(h*scale));canvas.width=w;canvas.height=h;canvas.getContext("2d").drawImage(img,0,0,w,h);
- let quality=.78,out=canvas.toDataURL("image/jpeg",quality);while(out.length*0.75>maxBytes&&quality>.22){quality-=.07;out=canvas.toDataURL("image/jpeg",quality);}return out;
-}
-async function persistPhoto(dataUrl,condominioId,category,itemId){
- if(!dataUrl)return "";if(/^https?:\/\//i.test(dataUrl)||String(dataUrl).startsWith(PHOTO_PREFIX))return dataUrl;
- const compressed=await compressPhoto(dataUrl);const photoId=`${category}_${itemId}`;const sizeBytes=Math.max(0,Math.round((compressed.length-compressed.indexOf(",")-1)*3/4));
- await setDoc(doc(db,"condominios",condominioId,"fotos",photoId),{dataUrl:compressed,category,itemId,sizeBytes,status:"active",createdAt:serverTimestamp()});
- await setDoc(doc(db,"condominios",condominioId,"fotos_stats","resumo"),{photos:increment(1),bytes:increment(sizeBytes),updatedAt:serverTimestamp()},{merge:true});
- return PHOTO_PREFIX+photoId;
-}
-async function hydratePhotos(value,condominioId){
- const refs=[...(value.orders||[]),...(value.correspondences||[])].map(x=>x.photo).filter(x=>x&&String(x).startsWith(PHOTO_PREFIX));
- if(!refs.length)return value;const ids=[...new Set(refs.map(x=>String(x).slice(PHOTO_PREFIX.length)))];const photos={};
- await Promise.all(ids.map(async id=>{const snap=await getDoc(doc(db,"condominios",condominioId,"fotos",id));if(snap.exists())photos[id]=snap.data().dataUrl||"";}));
- const hydrate=x=>x.photo&&String(x.photo).startsWith(PHOTO_PREFIX)?{...x,photoRef:x.photo,photo:photos[String(x.photo).slice(PHOTO_PREFIX.length)]||""}:x;
- return {...value,orders:(value.orders||[]).map(hydrate),correspondences:(value.correspondences||[]).map(hydrate)};
-}
+async function persistPhoto(dataUrl,condominioId,category,itemId){if(!dataUrl)return "";if(/^https?:\/\//i.test(dataUrl))return dataUrl;if(!storage)throw new Error("FIREBASE_STORAGE_NOT_CONFIGURED");const path=`condominios/${condominioId}/${category}/${itemId}.jpg`;const target=storageRef(storage,path);await uploadString(target,dataUrl,"data_url",{contentType:"image/jpeg"});return await getDownloadURL(target);}
 
 
 function uid(p="id"){return p+"-"+Date.now()+"-"+Math.random().toString(36).slice(2,7)}
@@ -341,8 +321,7 @@ function AppContent({user,onLogout}){
  const [data,setData]=useState(initial); const [tab,setTab]=useState("home"); const [query,setQuery]=useState("");
  const [showAdd,setShowAdd]=useState(false); const [showResidentImport,setShowResidentImport]=useState(false); const [residentImportPreview,setResidentImportPreview]=useState(null); const [showCorrespondence,setShowCorrespondence]=useState(false); const [sharingCorrespondence,setSharingCorrespondence]=useState(null); const [identifyingCorrespondence,setIdentifyingCorrespondence]=useState(null); const [menuOpen,setMenuOpen]=useState(false); const [showResident,setShowResident]=useState(false); const [residentEdit,setResidentEdit]=useState(null); const [residentUnit,setResidentUnit]=useState(null); const [showCourier,setShowCourier]=useState(false); const [scan,setScan]=useState(false); const [qrOrder,setQrOrder]=useState(null); const [pickupReceiptOrders,setPickupReceiptOrders]=useState([]);
  const [notice,setNotice]=useState(""); const [detailOrder,setDetailOrder]=useState(null); const [editingNotification,setEditingNotification]=useState(null); const [editingCorrespondenceNotification,setEditingCorrespondenceNotification]=useState(null); const [selectedOrderIds,setSelectedOrderIds]=useState([]); const [identifyingOrder,setIdentifyingOrder]=useState(null);
- const [tenantId,setTenantId]=useState(""); const [tenantName,setTenantName]=useState(""); const [userRole,setUserRole]=useState(""); const [cloudReady,setCloudReady]=useState(false); const [cloudError,setCloudError]=useState("");
- const [photoCleanup,setPhotoCleanup]=useState(null); const [cleanupBusy,setCleanupBusy]=useState(false); const cleanupLock=useRef(false);
+ const [tenantId,setTenantId]=useState(""); const [tenantName,setTenantName]=useState(""); const [cloudReady,setCloudReady]=useState(false); const [cloudError,setCloudError]=useState("");
  const lastCloudJson=useRef(""); const applyingCloud=useRef(false);
  // O perfil do usuário é provisionado pelo administrador no Firestore; o cliente não pode definir seu próprio condomínio.
  useEffect(()=>{
@@ -354,7 +333,7 @@ function AppContent({user,onLogout}){
     if(!profileSnap.exists()) {setCloudError("Seu usuário ainda não foi vinculado a um condomínio. Peça ao administrador do The Door para concluir seu cadastro.");return;}
     const profile=profileSnap.data();
     if(profile.status!=="active"||!profile.condominioId){setCloudError("Seu acesso está inativo ou ainda não foi vinculado a um condomínio. Entre em contato com o administrador.");return;}
-    const cid=String(profile.condominioId); setTenantId(cid); setUserRole(String(profile.role||""));
+    const cid=String(profile.condominioId); setTenantId(cid);
     const condoSnap=await getDoc(doc(db,"condominios",cid));
     if(!active)return;
     if(condoSnap.exists()){
@@ -374,9 +353,8 @@ function AppContent({user,onLogout}){
      }
      const cloud=snap.data(); const clean={residents:Array.isArray(cloud.residents)?cloud.residents:[],couriers:Array.isArray(cloud.couriers)?cloud.couriers:[],orders:Array.isArray(cloud.orders)?cloud.orders:[],correspondences:Array.isArray(cloud.correspondences)?cloud.correspondences:[]};
      lastCloudJson.current=JSON.stringify(stripPhotos(clean));
-     const hydrated=await hydratePhotos(clean,cid);if(!active)return;
      applyingCloud.current=true;
-     setData(current=>mergeLocalPhotos(hydrated,current));
+     setData(current=>mergeLocalPhotos(clean,current));
      setCloudError(""); setCloudReady(true);
      Promise.resolve().then(()=>{applyingCloud.current=false;});
     },e=>{if(active)setCloudError("Falha ao sincronizar com o Firestore. Confira as regras e o vínculo do usuário.");});
@@ -384,56 +362,6 @@ function AppContent({user,onLogout}){
   }
   connect(); return ()=>{active=false;if(stopData)stopData();};
  },[user.uid]);
- // A solicitação de limpeza fica no Firestore e é compartilhada com todos os dispositivos do condomínio.
- useEffect(()=>{
-  if(!tenantId)return;
-  return onSnapshot(doc(db,"condominios",tenantId,"fotos_limpeza","solicitacao_atual"),snap=>setPhotoCleanup(snap.exists()?{id:snap.id,...snap.data()}:null),()=>{});
- },[tenantId]);
- useEffect(()=>{
-  if(!cloudReady||!tenantId)return;
-  let cancelled=false;
-  (async()=>{
-   try{
-    const requestRef=doc(db,"condominios",tenantId,"fotos_limpeza","solicitacao_atual");
-    const current=await getDoc(requestRef);if(cancelled||current.exists()&&["pending","approved","processing"].includes(current.data().status))return;
-    const cutoff=Date.now()-30*86400000, candidates=[];
-    const completed=new Map();
-    for(const o of data.orders||[])if(o.status==="Retirada"&&o.pickedAt)completed.set("encomendas_"+o.id,{date:o.pickedAt,kind:"encomenda"});
-    for(const c of data.correspondences||[])if(c.status==="Entregue"&&c.deliveredAt)completed.set("correspondencias_"+c.id,{date:c.deliveredAt,kind:"correspondência"});
-    if(!completed.size)return;
-    const photos=await getDocs(collection(db,"condominios",tenantId,"fotos"));
-    for(const snap of photos.docs){const p=snap.data(),item=completed.get(snap.id),date=item?new Date(item.date).getTime():NaN;if(item&&Number.isFinite(date)&&date<=cutoff&&p.status!=="deleted")candidates.push({photoId:snap.id,sizeBytes:Number(p.sizeBytes||0),kind:item.kind});}
-    if(cancelled||!candidates.length)return;
-    // Solicitações pequenas e previsíveis: no máximo 300 referências por documento.
-    const batch=candidates.slice(0,300),bytes=batch.reduce((n,x)=>n+x.sizeBytes,0);
-    await setDoc(requestRef,{status:"pending",photos:batch,count:batch.length,bytes,createdAt:serverTimestamp(),condominioId:tenantId},{merge:false});
-   }catch(e){console.warn("Verificação de retenção de fotos",e)}
-  })();return()=>{cancelled=true};
- },[cloudReady,tenantId,data.orders,data.correspondences]);
- async function approveAndCleanPhotos(){
-  if(!tenantId||!photoCleanup?.photos?.length||!["admin","owner"].includes(userRole)||cleanupLock.current)return;
-  cleanupLock.current=true;setCleanupBusy(true);const requestRef=doc(db,"condominios",tenantId,"fotos_limpeza","solicitacao_atual");
-  try{
-   const claimed=await runTransaction(db,async tx=>{
-    const snap=await tx.get(requestRef);if(!snap.exists())return false;const current=snap.data();
-    const claimMs=current.claimAt?.toMillis?current.claimAt.toMillis():0;
-    if(current.status==="pending"){tx.update(requestRef,{status:"approved",approvedAt:serverTimestamp(),approvedBy:user.email||user.uid});return "retry";}
-    if(current.status==="approved"||(current.status==="processing"&&Date.now()-claimMs>120000)){tx.update(requestRef,{status:"processing",claimAt:serverTimestamp(),claimedBy:user.uid});return true;}
-    return false;
-   });
-   if(claimed==="retry"){setTimeout(()=>{if(!cleanupLock.current)approveAndCleanPhotos()},0);return;}
-   if(!claimed)return;
-   const latest=await getDoc(requestRef),items=latest.exists()?latest.data().photos||[]:[];let removed=0,bytes=0;
-   for(const item of items){
-    const photoRef=doc(db,"condominios",tenantId,"fotos",item.photoId),statsRef=doc(db,"condominios",tenantId,"fotos_stats","resumo");
-    const result=await runTransaction(db,async tx=>{const photoSnap=await tx.get(photoRef);if(!photoSnap.exists())return null;const size=Number(photoSnap.data().sizeBytes||item.sizeBytes||0);const statsSnap=await tx.get(statsRef),stats=statsSnap.exists()?statsSnap.data():{};tx.delete(photoRef);tx.set(statsRef,{photos:Math.max(0,Number(stats.photos||0)-1),bytes:Math.max(0,Number(stats.bytes||0)-size),updatedAt:serverTimestamp()},{merge:true});return size;});
-    if(result!==null){removed++;bytes+=result;}
-   }
-   await updateDoc(requestRef,{status:"completed",removed,bytesRemoved:bytes,completedAt:serverTimestamp()});setPhotoCleanup(null);notify(`Limpeza concluída: ${removed} foto(s) removida(s). O histórico foi preservado.`);
-  }catch(e){setCloudError("Não foi possível concluir a limpeza das fotos. Verifique as regras do Firestore. ("+(e.code||"erro")+")");}
-  finally{cleanupLock.current=false;setCleanupBusy(false)}
- }
- useEffect(()=>{if(["approved","processing"].includes(photoCleanup?.status)&&["admin","owner"].includes(userRole)&&!cleanupBusy)approveAndCleanPhotos()},[photoCleanup?.status,tenantId,userRole]);
  useEffect(()=>{
   if(!cloudReady||!tenantId||applyingCloud.current)return;
   const cloudData=stripPhotos(data); const json=JSON.stringify(cloudData);
@@ -719,6 +647,7 @@ function confirmResidentImport(){
    {tab==="couriers"&&<><SectionTitle icon={<Truck/>} title="Entregadores"/><div className="toolbar"><button className="primary" onClick={()=>setShowCourier(true)}><Plus/> Cadastrar entregador</button></div><div className="cards">{data.couriers.map(c=><div className="card" key={c.id}><b>{c.name}</b><small>{c.company||"Sem empresa"} • {c.phone||"Sem telefone"}</small><small>Documento: {c.doc||"—"} • Placa: {c.plate||"—"}</small></div>)}</div></>}
    {tab==="history"&&<><SectionTitle icon={<History/>} title="Histórico de movimentações"/><div className="toolbar"><div className="search"><Search/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar código The Door, rastreio, nota fiscal, morador ou apartamento..."/></div></div><OrderList orders={orders.filter(o=>["Retirada","Encaminhada à portaria"].includes(o.status)&&matchesSearch({...o,address:displayUnit(o.block,o.apt)},query))} data={data} onWhats={sendWhatsApp} onDeliver={deliver} onDelete={removeOrder} onShowQr={setQrOrder} onShowDetails={setDetailOrder} onConfirmPickup={sendPickupConfirmation}/></>}
   </main>
+  <TheoSupport user={user} tenantId={tenantId} tenantName={tenantName}/>
   <nav className="bottom-nav">{[["home","Início",Home],["pending","Pendências",Clock],["orders","Encomendas",PackagePlus],["correspondence","Cartas",Mail],["menu","Menu",Menu]].map(([k,l,I])=><button className={tab===k?"active":""} onClick={()=>k==="menu"?setMenuOpen(true):setTab(k)} key={k}><span className="bottom-nav-icon"><I/>{k==="pending"&&totalNotificationQueue>0&&<span className="bottom-notification-count">{totalNotificationQueue>99?"99+":totalNotificationQueue}</span>}</span><span>{l}</span></button>)}</nav>
   {menuOpen&&<div className="menu-overlay" onClick={()=>setMenuOpen(false)}><div className="side-menu" onClick={e=>e.stopPropagation()}><div className="side-menu-head"><div><b>Menu</b><small>{tenantName||"Condomínio"}</small></div><button onClick={()=>setMenuOpen(false)}><X/></button></div><button className="menu-notifications" onClick={()=>{setTab("notifications");setMenuOpen(false)}}><MessageSquare/> <span>Avisos</span>{totalNotificationQueue>0&&<span className="notification-count">{totalNotificationQueue>99?"99+":totalNotificationQueue}</span>}</button><button onClick={()=>{setTab("residents");setMenuOpen(false)}}><Users/> Moradores</button><button onClick={()=>{setShowResidentImport(true);setMenuOpen(false)}}><Upload/> Importar moradores</button><button onClick={()=>{setTab("couriers");setMenuOpen(false)}}><Truck/> Entregadores</button><button onClick={()=>{setTab("history");setMenuOpen(false)}}><Clock/> Histórico</button><div className="menu-divider"/><button onClick={onLogout}><LogOut/> Sair</button></div></div>}
   {detailOrder&&<OrderDetailsModal order={detailOrder} data={data} onClose={()=>setDetailOrder(null)}/>}
@@ -736,7 +665,6 @@ function confirmResidentImport(){
   {scan&&<Scanner orders={orders} onClose={()=>setScan(false)} onRead={scannedCheckout}/>}
   {qrOrder&&<QrModal order={qrOrder} resident={data.residents.find(r=>r.id===qrOrder.residentId)} onClose={()=>setQrOrder(null)}/> }
   {pickupReceiptOrders.length>0&&<PickupReceiptModal orders={pickupReceiptOrders} residents={data.residents} onClose={()=>setPickupReceiptOrders([])}/> }
-  {photoCleanup&&["pending","approved","processing"].includes(photoCleanup.status)&&<div className="overlay" role="alertdialog" aria-modal="true"><div className="modal photo-cleanup-modal"><div className="modalhead"><h3>Revisão de fotos antigas</h3></div><div className="form"><p>Há fotos de encomendas retiradas ou correspondências entregues há mais de 30 dias.</p><div className="cleanup-summary"><strong>{photoCleanup.count||photoCleanup.photos?.length||0}</strong><span>foto(s) aguardando exclusão</span><strong>{(Number(photoCleanup.bytes||0)/1048576).toFixed(2)} MB</strong><span>espaço estimado a liberar</span></div><p className="cleanup-note">Somente as imagens serão excluídas. Os dados, datas e registros do histórico serão preservados.</p>{["admin","owner"].includes(userRole)?photoCleanup.status==="pending"?<button className="primary wide" disabled={cleanupBusy} onClick={approveAndCleanPhotos}>{cleanupBusy?"Processando...":"Autorizar e excluir fotos"}</button>:<p className="cleanup-wait">{cleanupBusy?"Exclusão em andamento...":"A limpeza foi autorizada e está sendo processada. O aviso será removido após a conclusão."}</p>:<p className="cleanup-wait">Aguardando autorização do administrador. Este aviso continuará aparecendo nos dispositivos até a conclusão.</p>}</div></div></div>}
   {notice&&<div className="toast">{notice}</div>}
  </div>
 }
@@ -790,7 +718,7 @@ function AddOrder({data,onClose,onSave}){
   if(!photo){setError("Tire a foto da etiqueta para receber a encomenda.");return}
   setBusy(true);setError("");
   try{await onSave({residentId:"",courier:"",tracking:"",description:"",observations:"",notificationChoice:"later",messageTemplate:"Olá, {morador}! Sua encomenda {codigo} está disponível para retirada na portaria. Informe o código {rastreio} ao atendente. Obrigado!",photo,residentName:"",address:"",identificationStatus:"pending"});}
-  catch(e){console.error(e);setError(e.code==="storage/unauthorized"?"O Firestore bloqueou o envio da foto. Publique as regras atualizadas do Firestore fornecidas no ZIP.":"Não foi possível salvar a foto na nuvem. Confira se as regras do Firestore foram atualizadas.");}
+  catch(e){console.error(e);setError(e.code==="storage/unauthorized"?"O Firebase Storage bloqueou o envio. Publique as regras de Storage fornecidas no ZIP.":"Não foi possível salvar a foto na nuvem. Confira se o Firebase Storage está ativado.");}
   finally{setBusy(false)}
  }
 
@@ -872,7 +800,7 @@ function CorrespondenceForm({data,onClose,onSave}){
   try{const dataUrl=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file)});const img=await new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve(image);image.onerror=reject;image.src=dataUrl});const max=1280,scale=Math.min(1,max/Math.max(img.width,img.height));const canvas=document.createElement("canvas");canvas.width=Math.round(img.width*scale);canvas.height=Math.round(img.height*scale);canvas.getContext("2d").drawImage(img,0,0,canvas.width,canvas.height);setPhoto(canvas.toDataURL("image/jpeg",0.78));}
   catch{setError("Não foi possível carregar a foto. Tente novamente.")}
  }
- async function save(){if(!photo){setError("Tire a foto da correspondência para continuar.");return}setBusy(true);setError("");try{await onSave({photo,type:"Carta",sender:"",tracking:"",observations:"",residentId:"",residentName:"",address:""});}catch(e){console.error(e);setError(e.code==="storage/unauthorized"?"O Firestore bloqueou o envio da foto. Publique as regras atualizadas do Firestore fornecidas no ZIP.":"Não foi possível salvar a foto na nuvem. Confira se as regras do Firestore foram atualizadas.");}finally{setBusy(false)}}
+ async function save(){if(!photo){setError("Tire a foto da correspondência para continuar.");return}setBusy(true);setError("");try{await onSave({photo,type:"Carta",sender:"",tracking:"",observations:"",residentId:"",residentName:"",address:""});}catch(e){console.error(e);setError(e.code==="storage/unauthorized"?"O Firebase Storage bloqueou o envio. Publique as regras de Storage fornecidas no ZIP.":"Não foi possível salvar a foto na nuvem. Confira se o Firebase Storage está ativado.");}finally{setBusy(false)}}
  return <Modal title="Receber correspondência" onClose={onClose}><div className="form"><p className="hint">Tire somente a foto da correspondência. Ela irá para <strong>Pendências</strong> e o The Door fará a leitura da etiqueta automaticamente.</p><label>Foto da correspondência / etiqueta<input type="file" accept="image/*" capture="environment" onChange={e=>handlePhoto(e.target.files?.[0])}/></label>{photo&&<div className="ai-label-panel"><img src={photo} alt="Prévia da correspondência"/><div className="ai-label-status">Foto pronta. Ao confirmar, a correspondência vai para Pendências.</div></div>}{error&&<p className="hint">{error}</p>}<button className="primary wide" disabled={!photo||busy} onClick={save}>{busy?"Salvando...":"Enviar para Pendências"}</button></div></Modal>
 }
 function ResidentImportModal({onClose,onImport}){
@@ -1001,8 +929,76 @@ function QrModal({order,resident,onClose}){
  return <Modal title="QR Code da encomenda" onClose={onClose}><div className="qr-card">{src?<img src={src} alt={`QR Code ${order.code}`}/>:<p>{error||"Gerando QR Code..."}</p>}<strong>{order.code}</strong><p>{resident?.name||order.residentName||"Morador"}</p><p>{resident?displayUnit(resident.block,resident.apt):order.address}</p>{order.tracking&&<small>Rastreio: {order.tracking}</small>}<button className="primary wide" onClick={async()=>{if(!src)return;try{const blob=await (await fetch(src)).blob();const file=new File([blob],`The-Door-${order.code}.png`,{type:"image/png"});if(navigator.share&&navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({files:[file],title:`QR Code ${order.code}`,text:`QR Code da encomenda ${order.code}`});return}}catch(e){}const w=window.open("","_blank");if(w){w.document.write(`<title>QR ${order.code}</title><div style="font-family:Arial;text-align:center;padding:24px"><h2>The Door - ${order.code}</h2><img src="${src}" style="width:280px;height:280px"/><p>${resident?.name||order.residentName||"Morador"}</p><p>${resident?displayUnit(resident.block,resident.apt):order.address||""}</p></div>`);w.document.close();w.focus();setTimeout(()=>w.print(),300)}}}>Imprimir QR Code</button><button type="button" className="wide" onClick={async()=>{if(!src)return;const msg=`Olá, ${resident?.name||order.residentName||"morador"}! Segue o QR Code da sua encomenda ${order.code}. Apresente este código na portaria para retirada.`;try{const blob=await (await fetch(src)).blob();const file=new File([blob],`The-Door-${order.code}.png`,{type:"image/png"});if(navigator.share&&navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({files:[file],title:`QR Code ${order.code}`,text:msg});return}}catch(e){}const a=document.createElement("a");a.href=src;a.download=`The-Door-${order.code}.png`;a.click();const url=whatsappUrl(resident?.phone,msg);if(url)window.open(url,"_blank");else window.open("https://wa.me/?text="+encodeURIComponent(msg),"_blank")}}><Send/> Compartilhar QR Code</button><button type="button" className="wide" onClick={()=>{const msg=`Olá, ${resident?.name||order.residentName||"morador"}! Sua encomenda ${order.code} está disponível para retirada na portaria. Apresente o QR Code da encomenda no atendimento.`;const url=whatsappUrl(resident?.phone,msg);if(url){if(!openWhatsAppChat(resident?.phone,msg))window.open(url,"_blank")}else window.open("https://wa.me/?text="+encodeURIComponent(msg),"_blank")}}><Send/> Enviar aviso pelo WhatsApp</button></div></Modal>
 }
 
+
+const THEO_FAQ=[
+ {keys:["registrar encomenda","cadastrar encomenda","nova encomenda","pacote"],title:"Registrar encomenda",answer:"Para registrar uma encomenda, abra Encomendas e use o botão de adicionar. Fotografe a etiqueta, confira os dados identificados e confirme o cadastro. A encomenda ficará vinculada ao morador e ao condomínio."},
+ {keys:["retirada","dar baixa","baixar encomenda","entregou"],title:"Dar baixa na retirada",answer:"Localize a encomenda na lista e use a opção de retirada/baixa. Confirme os dados antes de concluir. O registro permanece no histórico."},
+ {keys:["morador","cadastrar residente","cadastro de morador"],title:"Cadastrar morador",answer:"Acesse Moradores e escolha a opção de adicionar. Informe nome, bloco, apartamento e os dados de contato disponíveis. Confira a unidade antes de salvar."},
+ {keys:["correspondência","carta","documento"],title:"Correspondências",answer:"Acesse Correspondências para registrar cartas e documentos. Vincule ao morador correto e confira a unidade antes de salvar."},
+ {keys:["whatsapp","mensagem","avisar morador","notificação"],title:"Avisar o morador",answer:"Abra o registro da encomenda ou correspondência e use a opção de mensagem/WhatsApp. Confira o telefone e o texto antes de enviar."},
+ {keys:["histórico","relatório","buscar encomenda","rastreio","nota fiscal"],title:"Histórico e pesquisa",answer:"Use a busca na área de encomendas para localizar por código The Door, rastreio, nota fiscal, morador ou apartamento. Os registros concluídos permanecem no histórico."},
+ {keys:["foto","imagem","excluir foto","armazenamento"],title:"Fotos e armazenamento",answer:"As fotos fazem parte do registro do pacote. A política de retenção prevê análise após 30 dias da retirada ou entrega. A exclusão depende da autorização do administrador e não deve apagar o histórico textual."}
+];
+function getTheoAnswer(message){
+ const q=String(message||"").toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g,"");
+ const hit=THEO_FAQ.find(item=>item.keys.some(k=>q.includes(k.normalize("NFD").replace(/[\u0300-\u036f]/g,""))));
+ return hit?{title:hit.title,text:hit.answer}:null;
+}
+function TheoSupport({user,tenantId,tenantName}){
+ const [open,setOpen]=useState(false),[draft,setDraft]=useState(""),[messages,setMessages]=useState([{from:"theo",text:"Olá! Sou o Theo, assistente virtual do The Door. Em que posso ajudar?"}]),[busy,setBusy]=useState(false),[tickets,setTickets]=useState([]);
+ useEffect(()=>{
+  if(!user?.uid)return;
+  const q=query(collection(db,"suporte_tickets"),where("uid","==",user.uid));
+  return onSnapshot(q,snap=>setTickets(snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(b.createdAt?.seconds||0)-(a.createdAt?.seconds||0))),()=>{});
+ },[user?.uid]);
+ useEffect(()=>{
+  const latest=tickets.find(t=>t.status==="answered"&&t.response&&!messages.some(m=>m.from==="moderator"&&m.ticketId===t.id));
+  if(latest)setMessages(m=>[...m,{from:"theo",text:"Recebi uma resposta do moderador do The Door:",ticketId:latest.id},{from:"moderator",text:latest.response,ticketId:latest.id}]);
+ },[tickets,messages]);
+ async function send(textOverride){
+  const text=String(textOverride??draft).trim();if(!text||busy)return;
+  setMessages(m=>[...m,{from:"user",text}]);setDraft("");
+  const answer=getTheoAnswer(text);
+  if(answer){setMessages(m=>[...m,{from:"theo",text:answer.text}]);return;}
+  setBusy(true);
+  try{
+   if(!tenantId)throw new Error("Condomínio não identificado");
+   const ref=await addDoc(collection(db,"suporte_tickets"),{uid:user.uid,userName:user.displayName||user.email||"Usuário",userEmail:user.email||"",condominioId:tenantId,condominioNome:tenantName||"Condomínio",question:text,status:"open",createdAt:serverTimestamp(),updatedAt:serverTimestamp(),source:"theo"});
+   setMessages(m=>[...m,{from:"theo",text:"Não encontrei uma orientação segura para essa dúvida. Encaminhei sua mensagem ao moderador do The Door. Você receberá a resposta aqui neste chat.",ticketId:ref.id}]);
+  }catch(e){setMessages(m=>[...m,{from:"theo",text:"Não consegui encaminhar agora. Verifique sua conexão e tente novamente. Se persistir, avise o administrador do condomínio."}]);}
+  finally{setBusy(false);}
+ }
+ const pending=tickets.filter(t=>t.status==="open").length;
+ return <div className="theo-support-root">
+  {open&&<section className="theo-chat" aria-label="Suporte Theo">
+   <header className="theo-chat-head"><div className="theo-avatar">👨🏻‍💻</div><div><b>Suporte The Door</b><small>Theo · Assistente virtual</small></div><button onClick={()=>setOpen(false)} aria-label="Fechar suporte">×</button></header>
+   <div className="theo-chat-body">
+    {messages.map((m,i)=><div key={i} className={"theo-message "+m.from}>{m.text}</div>)}
+    <div className="theo-faq-shortcuts">{["Como registrar encomenda?","Como dar baixa?","Como cadastrar morador?","Como avisar pelo WhatsApp?"].map(x=><button key={x} onClick={()=>send(x)}>{x}</button>)}</div>
+    {pending>0&&<small className="theo-ticket-status">{pending} dúvida(s) aguardando atendimento do moderador.</small>}
+   </div>
+   <form className="theo-chat-compose" onSubmit={e=>{e.preventDefault();send();}}><input value={draft} onChange={e=>setDraft(e.target.value)} placeholder="Digite sua dúvida..." aria-label="Digite sua dúvida"/><button disabled={busy||!draft.trim()}>{busy?"…":"➤"}</button></form>
+  </section>}
+  <button className="theo-launcher" onClick={()=>setOpen(v=>!v)} aria-label="Abrir suporte Theo"><span className="theo-launcher-avatar">👨🏻‍💻</span><span>Suporte</span></button>
+ </div>;
+}
+function OwnerSupportInbox({user}){
+ const [tickets,setTickets]=useState([]),[selected,setSelected]=useState(null),[reply,setReply]=useState(""),[busy,setBusy]=useState(false),[error,setError]=useState("");
+ useEffect(()=>onSnapshot(collection(db,"suporte_tickets"),snap=>setTickets(snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(b.createdAt?.seconds||0)-(a.createdAt?.seconds||0))),e=>setError("Não foi possível carregar os chamados de suporte. ("+(e.code||"erro")+")")),[]);
+ const open=tickets.filter(t=>t.status==="open"),answered=tickets.filter(t=>t.status==="answered");
+ async function answer(){if(!selected||!reply.trim())return;setBusy(true);try{await updateDoc(doc(db,"suporte_tickets",selected.id),{response:reply.trim(),status:"answered",answeredAt:serverTimestamp(),answeredBy:user.email||user.uid,updatedAt:serverTimestamp()});setSelected(null);setReply("");}catch(e){setError("Falha ao enviar resposta. ("+(e.code||"erro")+")")}finally{setBusy(false)}}
+ async function closeTicket(t){try{await updateDoc(doc(db,"suporte_tickets",t.id),{status:"closed",closedAt:serverTimestamp(),updatedAt:serverTimestamp()});if(selected?.id===t.id)setSelected(null)}catch(e){setError("Não foi possível encerrar o chamado.")}}
+ return <section className="owner-support card">
+  <div className="owner-support-title"><div><span className="eyebrow">ATENDIMENTO AOS USUÁRIOS</span><h2>Central de suporte</h2><p>O Theo encaminha para você as dúvidas que não consegue resolver.</p></div><div className="owner-support-count">{open.length}<small>novas</small></div></div>
+  {open.length>0&&<div className="owner-support-alert"><b>Mensagem recebida!</b><span>{open.length} dúvida(s) aguardando sua resposta.</span></div>}
+  {error&&<p className="admin-error">{error}</p>}
+  <div className="owner-support-list">{tickets.length===0?<small>Nenhuma dúvida recebida até o momento.</small>:tickets.map(t=><article key={t.id} className="owner-support-ticket"><div><b>{t.question||"Dúvida sem texto"}</b><small>{t.userName||t.userEmail||"Usuário"} · {t.condominioNome||t.condominioId||"Condomínio"} · {t.createdAt?.toDate?t.createdAt.toDate().toLocaleString("pt-BR"):"agora"}</small><span className={"support-status "+t.status}>{t.status==="open"?"Aguardando resposta":t.status==="answered"?"Respondido":"Encerrado"}</span></div><div className="owner-support-actions"><button onClick={()=>{setSelected(t);setReply(t.response||"")}}>Abrir</button>{t.status!=="closed"&&<button onClick={()=>closeTicket(t)}>Encerrar</button>}</div></article>)}</div>
+  {selected&&<div className="support-reply-panel"><b>Responder: {selected.userName||selected.userEmail}</b><p>{selected.question}</p><textarea rows="4" value={reply} onChange={e=>setReply(e.target.value)} placeholder="Digite sua orientação para o usuário..."/><div><button onClick={()=>setSelected(null)}>Cancelar</button><button className="primary" disabled={busy||!reply.trim()} onClick={answer}>{busy?"Enviando...":"Enviar resposta"}</button></div></div>}
+  <small className="owner-support-foot">{answered.length} respondido(s) · {tickets.filter(t=>t.status==="closed").length} encerrado(s)</small>
+ </section>;
+}
 function OwnerAdmin({user,onLogout}){
- const [condos,setCondos]=useState([]),[logs,setLogs]=useState([]),[users,setUsers]=useState([]),[condoMetrics,setCondoMetrics]=useState({});
+ const [condos,setCondos]=useState([]),[logs,setLogs]=useState([]),[users,setUsers]=useState([]);
  const [loading,setLoading]=useState(true),[error,setError]=useState(""),[editing,setEditing]=useState(null),[filter,setFilter]=useState("");
  const blank={nome:"",responsavel:"",email:"",telefone:"",endereco:"",status:"ativo",valor:"",periodo:"mensal",inicio:new Date().toISOString().slice(0,10),vencimento:"",teste:false,diasTeste:"",observacoes:""};
  const [form,setForm]=useState(blank);
@@ -1014,21 +1010,7 @@ function OwnerAdmin({user,onLogout}){
     getDocs(collection(db,"usuarios")),
     getDocs(query(collection(db,"admin_logs"),orderBy("createdAt","desc"),limit(20)))
    ]);
-   const condoRows=c.docs.map(x=>({id:x.id,...x.data()}));
-   const metrics={};
-   await Promise.all(condoRows.map(async condo=>{
-    try{
-     const [appSnap,photoSnap,statsSnap,cleanupSnap]=await Promise.all([
-      getDoc(doc(db,"condominios",condo.id,"dados","app")),
-      getDocs(collection(db,"condominios",condo.id,"fotos")),
-      getDoc(doc(db,"condominios",condo.id,"fotos_stats","resumo")),
-      getDoc(doc(db,"condominios",condo.id,"fotos_limpeza","solicitacao_atual"))
-     ]);
-     const app=appSnap.exists()?appSnap.data():{},stats=statsSnap.exists()?statsSnap.data():{},cleanup=cleanupSnap.exists()?cleanupSnap.data():{};
-     metrics[condo.id]={residents:(app.residents||[]).length,orders:(app.orders||[]).length,correspondences:(app.correspondences||[]).length,photos:photoSnap.size,bytes:Number(stats.bytes||photoSnap.docs.reduce((n,d)=>n+Number(d.data().sizeBytes||0),0)),cleanupCount:cleanup.status==="pending"?Number(cleanup.count||0):0,cleanupBytes:cleanup.status==="pending"?Number(cleanup.bytes||0):0};
-    }catch(e){metrics[condo.id]={error:true,residents:0,orders:0,correspondences:0,photos:0,bytes:0,cleanupCount:0,cleanupBytes:0};}
-   }));
-   setCondoMetrics(metrics);setCondos(condoRows);
+   setCondos(c.docs.map(x=>({id:x.id,...x.data()})));
    setUsers(u.docs.map(x=>({id:x.id,...x.data()})));
    setLogs(l.docs.map(x=>({id:x.id,...x.data()})));
   }catch(e){setError("Não foi possível carregar a central. Confira as regras do Firestore. ("+(e.code||"erro")+")");}
@@ -1063,7 +1045,6 @@ function OwnerAdmin({user,onLogout}){
   catch(e){setError("Não foi possível alterar o status. ("+(e.code||"erro")+")")}
  }
  const today=new Date().toISOString().slice(0,10);
- const platformTotals=Object.values(condoMetrics).reduce((a,m)=>({residents:a.residents+(m.residents||0),orders:a.orders+(m.orders||0),correspondences:a.correspondences+(m.correspondences||0),photos:a.photos+(m.photos||0),bytes:a.bytes+(m.bytes||0)}),{residents:0,orders:0,correspondences:0,photos:0,bytes:0});
  const active=condos.filter(c=>c.status==="ativo"&&(!c.licenca?.vencimento||c.licenca.vencimento>=today)).length;
  const expired=condos.filter(c=>c.licenca?.vencimento&&c.licenca.vencimento<today).length;
  const due=condos.filter(c=>c.licenca?.vencimento&&c.licenca.vencimento>=today&&c.licenca.vencimento<=new Date(Date.now()+30*86400000).toISOString().slice(0,10)).length;
@@ -1073,6 +1054,7 @@ function OwnerAdmin({user,onLogout}){
   <main>
    <div className="hero"><div><span className="eyebrow">CENTRAL DA PLATAFORMA</span><h1>Administração The Door</h1><p>Gerencie condomínios, licenças e cobranças em um só lugar.</p></div><div className="hero-buttons"><button onClick={load}><RefreshCw/> Atualizar</button><button className="primary" onClick={openNew}><Plus/> Novo condomínio</button></div></div>
    {error&&<p className="admin-error">{error}</p>}
+   <OwnerSupportInbox user={user}/> 
    <section className="admin-overview">
     <div className="admin-section-head"><div><span className="eyebrow">VISÃO GERAL</span><h2>Operação da plataforma</h2><p>Acompanhe condomínios, licenças, acessos e receita em um único painel.</p></div></div>
     <div className="stats admin-stats">
@@ -1082,11 +1064,6 @@ function OwnerAdmin({user,onLogout}){
      <Stat icon={<Clock/>} label="Licenças vencidas" value={expired}/>
      <Stat icon={<Users/>} label="Usuários vinculados" value={users.length}/>
      <Stat icon={<Wallet/>} label="Receita mensal cadastrada" value={"R$ "+condos.filter(c=>c.status==="ativo").reduce((a,c)=>a+Number(c.licenca?.valor||0),0).toLocaleString("pt-BR",{minimumFractionDigits:2})}/>
-     <Stat icon={<Users/>} label="Moradores cadastrados" value={platformTotals.residents}/>
-     <Stat icon={<PackagePlus/>} label="Encomendas registradas" value={platformTotals.orders}/>
-     <Stat icon={<Mail/>} label="Correspondências" value={platformTotals.correspondences}/>
-     <Stat icon={<Upload/>} label="Fotos armazenadas" value={platformTotals.photos}/>
-     <Stat icon={<Wallet/>} label="Armazenamento total" value={(platformTotals.bytes/1048576).toFixed(2)+" MB"}/>
     </div>
    </section>
    <SectionTitle icon={<Building2/>} title="Condomínios e licenças"/>
@@ -1095,7 +1072,6 @@ function OwnerAdmin({user,onLogout}){
    {loading?<div className="empty">Carregando dados administrativos...</div>:shown.length===0?<div className="empty">Nenhum condomínio cadastrado.</div>:<div className="cards admin-condo-list">{shown.map(c=><div className="card admin-condo" key={c.id}>
     <div className="admin-condo-top"><div><b>{c.nome||"Condomínio sem nome"}</b><small>{c.responsavel||"Responsável não informado"} · {c.endereco||"Endereço não informado"}</small></div><span className={"badge "+(c.status==="ativo"?"done":"")}>{c.status||"sem status"}</span></div>
     <div className="admin-meta"><span>Valor: <b>R$ {Number(c.licenca?.valor||0).toLocaleString("pt-BR",{minimumFractionDigits:2})}</b></span><span>Cobrança: <b>{c.licenca?.periodo||"não definida"}</b></span><span>Vencimento: <b>{c.licenca?.vencimento?new Date(c.licenca.vencimento+"T12:00:00").toLocaleDateString("pt-BR"):"não definido"}</b></span><span>Teste: <b>{c.licenca?.teste?"Sim":"Não"}</b></span></div>
-    <div className="admin-meta condo-usage"><span>Moradores: <b>{condoMetrics[c.id]?.residents??"—"}</b></span><span>Encomendas: <b>{condoMetrics[c.id]?.orders??"—"}</b></span><span>Correspondências: <b>{condoMetrics[c.id]?.correspondences??"—"}</b></span><span>Fotos: <b>{condoMetrics[c.id]?.photos??"—"}</b></span><span>Armazenamento: <b>{condoMetrics[c.id]?`${(condoMetrics[c.id].bytes/1048576).toFixed(2)} MB`:"—"}</b></span>{condoMetrics[c.id]?.cleanupCount>0&&<span>Fotos para revisar: <b>{condoMetrics[c.id].cleanupCount} · {(condoMetrics[c.id].cleanupBytes/1048576).toFixed(2)} MB</b></span>}</div>
     <div className="admin-actions"><button onClick={()=>openEdit(c)}><Pencil/> Editar / licença</button>{c.status==="suspenso"?<button className="primary" onClick={()=>changeStatus(c,"ativo")}>Reativar</button>:<button className="danger-action" onClick={()=>changeStatus(c,"suspenso")}>Suspender acesso</button>}</div>
    </div>)}</div>}
    <SectionTitle icon={<Users/>} title="Acessos dos condomínios"/>
