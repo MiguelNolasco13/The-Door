@@ -565,3 +565,12 @@ nav button.active{
 .form-section-title{margin:12px 0 2px;font-size:13px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:#e7bd58}
 .form-grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 @media (max-width:560px){.form-grid-2{grid-template-columns:1fr}}
+
+/* Aviso compartilhado de retenção de fotos */
+.photo-cleanup-modal{max-width:460px;width:min(92vw,460px)}
+.cleanup-summary{display:grid;grid-template-columns:1fr 1fr;gap:7px 14px;padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel2);text-align:center}
+.cleanup-summary strong{font-size:1.35rem;color:var(--gold2)}
+.cleanup-summary span{font-size:.78rem;color:var(--muted)}
+.cleanup-note,.cleanup-wait{font-size:.86rem;line-height:1.5;color:var(--muted)}
+.cleanup-wait{padding:12px;border-left:3px solid var(--gold);background:var(--panel2);border-radius:8px}
+.condo-usage{margin-top:10px;padding-top:10px;border-top:1px solid var(--border)}
