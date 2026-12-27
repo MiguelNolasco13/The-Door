@@ -971,7 +971,7 @@ function TheoSupport({user,tenantId,tenantName}){
  const pending=tickets.filter(t=>t.status==="open").length;
  return <div className="theo-support-root">
   {open&&<section className="theo-chat" aria-label="Suporte Theo">
-   <header className="theo-chat-head"><div className="theo-avatar">👨🏻‍💻</div><div><b>Suporte The Door</b><small>Theo · Assistente virtual</small></div><button onClick={()=>setOpen(false)} aria-label="Fechar suporte">×</button></header>
+   <header className="theo-chat-head"><img className="theo-avatar-img" src="/The-Door/theo-avatar.jpg" alt="Theo, assistente virtual"/><div><b>Suporte The Door</b><small>Theo · Assistente virtual</small></div><button onClick={()=>setOpen(false)} aria-label="Fechar suporte">×</button></header>
    <div className="theo-chat-body">
     {messages.map((m,i)=><div key={i} className={"theo-message "+m.from}>{m.text}</div>)}
     <div className="theo-faq-shortcuts">{["Como registrar encomenda?","Como dar baixa?","Como cadastrar morador?","Como avisar pelo WhatsApp?"].map(x=><button key={x} onClick={()=>send(x)}>{x}</button>)}</div>
@@ -979,7 +979,7 @@ function TheoSupport({user,tenantId,tenantName}){
    </div>
    <form className="theo-chat-compose" onSubmit={e=>{e.preventDefault();send();}}><input value={draft} onChange={e=>setDraft(e.target.value)} placeholder="Digite sua dúvida..." aria-label="Digite sua dúvida"/><button disabled={busy||!draft.trim()}>{busy?"…":"➤"}</button></form>
   </section>}
-  <button className="theo-launcher" onClick={()=>setOpen(v=>!v)} aria-label="Abrir suporte Theo"><span className="theo-launcher-avatar">👨🏻‍💻</span><span>Suporte</span></button>
+  <button className="theo-launcher" onClick={()=>setOpen(v=>!v)} aria-label="Abrir suporte Theo"><img className="theo-launcher-avatar-img" src="/The-Door/theo-avatar.jpg" alt=""/><span>Suporte</span></button>
  </div>;
 }
 function OwnerSupportInbox({user}){
@@ -989,10 +989,14 @@ function OwnerSupportInbox({user}){
  async function answer(){if(!selected||!reply.trim())return;setBusy(true);try{await updateDoc(doc(db,"suporte_tickets",selected.id),{response:reply.trim(),status:"answered",answeredAt:serverTimestamp(),answeredBy:user.email||user.uid,updatedAt:serverTimestamp()});setSelected(null);setReply("");}catch(e){setError("Falha ao enviar resposta. ("+(e.code||"erro")+")")}finally{setBusy(false)}}
  async function closeTicket(t){try{await updateDoc(doc(db,"suporte_tickets",t.id),{status:"closed",closedAt:serverTimestamp(),updatedAt:serverTimestamp()});if(selected?.id===t.id)setSelected(null)}catch(e){setError("Não foi possível encerrar o chamado.")}}
  return <section className="owner-support card">
-  <div className="owner-support-title"><div><span className="eyebrow">ATENDIMENTO AOS USUÁRIOS</span><h2>Central de suporte</h2><p>O Theo encaminha para você as dúvidas que não consegue resolver.</p></div><div className="owner-support-count">{open.length}<small>novas</small></div></div>
-  {open.length>0&&<div className="owner-support-alert"><b>Mensagem recebida!</b><span>{open.length} dúvida(s) aguardando sua resposta.</span></div>}
+  <div className="owner-support-hero">
+   <div className="owner-support-brand"><img src="/The-Door/theo-avatar.jpg" alt="Theo, assistente virtual"/><div><span className="eyebrow">ATENDIMENTO AOS USUÁRIOS</span><h2>Central de suporte</h2><p>O Theo está pronto para ajudar. Quando precisar de você, a mensagem chega aqui.</p></div></div>
+   <div className="owner-support-count">{open.length}<small>novas</small></div>
+  </div>
+  {open.length>0?<div className="owner-support-alert"><span className="owner-support-alert-icon">✉</span><div><b>Mensagem recebida!</b><span>{open.length} dúvida(s) aguardando sua resposta.</span></div><span className="owner-support-pulse"/></div>:<div className="owner-support-empty"><span className="owner-support-empty-icon">✓</span><div><b>Tudo em dia!</b><span>Quando um usuário precisar de ajuda, a mensagem aparecerá aqui.</span></div></div>}
+  <div className="owner-support-metrics"><div><b>{open.length}</b><span>Aguardando resposta</span></div><div><b>{answered.length}</b><span>Respondidos</span></div><div><b>{tickets.filter(t=>t.status==="closed").length}</b><span>Encerrados</span></div></div>
   {error&&<p className="admin-error">{error}</p>}
-  <div className="owner-support-list">{tickets.length===0?<small>Nenhuma dúvida recebida até o momento.</small>:tickets.map(t=><article key={t.id} className="owner-support-ticket"><div><b>{t.question||"Dúvida sem texto"}</b><small>{t.userName||t.userEmail||"Usuário"} · {t.condominioNome||t.condominioId||"Condomínio"} · {t.createdAt?.toDate?t.createdAt.toDate().toLocaleString("pt-BR"):"agora"}</small><span className={"support-status "+t.status}>{t.status==="open"?"Aguardando resposta":t.status==="answered"?"Respondido":"Encerrado"}</span></div><div className="owner-support-actions"><button onClick={()=>{setSelected(t);setReply(t.response||"")}}>Abrir</button>{t.status!=="closed"&&<button onClick={()=>closeTicket(t)}>Encerrar</button>}</div></article>)}</div>
+  <div className="owner-support-list"><div className="owner-support-list-head"><b>Caixa de entrada</b><small>{tickets.length} atendimento(s)</small></div>{tickets.length===0?<small>Nenhuma dúvida recebida até o momento.</small>:tickets.map(t=><article key={t.id} className="owner-support-ticket"><div><b>{t.question||"Dúvida sem texto"}</b><small>{t.userName||t.userEmail||"Usuário"} · {t.condominioNome||t.condominioId||"Condomínio"} · {t.createdAt?.toDate?t.createdAt.toDate().toLocaleString("pt-BR"):"agora"}</small><span className={"support-status "+t.status}>{t.status==="open"?"Aguardando resposta":t.status==="answered"?"Respondido":"Encerrado"}</span></div><div className="owner-support-actions"><button onClick={()=>{setSelected(t);setReply(t.response||"")}}>Abrir</button>{t.status!=="closed"&&<button onClick={()=>closeTicket(t)}>Encerrar</button>}</div></article>)}</div>
   {selected&&<div className="support-reply-panel"><b>Responder: {selected.userName||selected.userEmail}</b><p>{selected.question}</p><textarea rows="4" value={reply} onChange={e=>setReply(e.target.value)} placeholder="Digite sua orientação para o usuário..."/><div><button onClick={()=>setSelected(null)}>Cancelar</button><button className="primary" disabled={busy||!reply.trim()} onClick={answer}>{busy?"Enviando...":"Enviar resposta"}</button></div></div>}
   <small className="owner-support-foot">{answered.length} respondido(s) · {tickets.filter(t=>t.status==="closed").length} encerrado(s)</small>
  </section>;
