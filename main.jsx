@@ -647,7 +647,7 @@ function confirmResidentImport(){
    {tab==="couriers"&&<><SectionTitle icon={<Truck/>} title="Entregadores"/><div className="toolbar"><button className="primary" onClick={()=>setShowCourier(true)}><Plus/> Cadastrar entregador</button></div><div className="cards">{data.couriers.map(c=><div className="card" key={c.id}><b>{c.name}</b><small>{c.company||"Sem empresa"} • {c.phone||"Sem telefone"}</small><small>Documento: {c.doc||"—"} • Placa: {c.plate||"—"}</small></div>)}</div></>}
    {tab==="history"&&<><SectionTitle icon={<History/>} title="Histórico de movimentações"/><div className="toolbar"><div className="search"><Search/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar código The Door, rastreio, nota fiscal, morador ou apartamento..."/></div></div><OrderList orders={orders.filter(o=>["Retirada","Encaminhada à portaria"].includes(o.status)&&matchesSearch({...o,address:displayUnit(o.block,o.apt)},query))} data={data} onWhats={sendWhatsApp} onDeliver={deliver} onDelete={removeOrder} onShowQr={setQrOrder} onShowDetails={setDetailOrder} onConfirmPickup={sendPickupConfirmation}/></>}
   </main>
-  <TheoSupport user={user} tenantId={tenantId} tenantName={tenantName}/>
+  <TheoSupport user={user} tenantId={tenantId} tenantName={tenantName} currentTab={tab}/>
   <nav className="bottom-nav">{[["home","Início",Home],["pending","Pendências",Clock],["orders","Encomendas",PackagePlus],["correspondence","Cartas",Mail],["menu","Menu",Menu]].map(([k,l,I])=><button className={tab===k?"active":""} onClick={()=>k==="menu"?setMenuOpen(true):setTab(k)} key={k}><span className="bottom-nav-icon"><I/>{k==="pending"&&totalNotificationQueue>0&&<span className="bottom-notification-count">{totalNotificationQueue>99?"99+":totalNotificationQueue}</span>}</span><span>{l}</span></button>)}</nav>
   {menuOpen&&<div className="menu-overlay" onClick={()=>setMenuOpen(false)}><div className="side-menu" onClick={e=>e.stopPropagation()}><div className="side-menu-head"><div><b>Menu</b><small>{tenantName||"Condomínio"}</small></div><button onClick={()=>setMenuOpen(false)}><X/></button></div><button className="menu-notifications" onClick={()=>{setTab("notifications");setMenuOpen(false)}}><MessageSquare/> <span>Avisos</span>{totalNotificationQueue>0&&<span className="notification-count">{totalNotificationQueue>99?"99+":totalNotificationQueue}</span>}</button><button onClick={()=>{setTab("residents");setMenuOpen(false)}}><Users/> Moradores</button><button onClick={()=>{setShowResidentImport(true);setMenuOpen(false)}}><Upload/> Importar moradores</button><button onClick={()=>{setTab("couriers");setMenuOpen(false)}}><Truck/> Entregadores</button><button onClick={()=>{setTab("history");setMenuOpen(false)}}><Clock/> Histórico</button><div className="menu-divider"/><button onClick={onLogout}><LogOut/> Sair</button></div></div>}
   {detailOrder&&<OrderDetailsModal order={detailOrder} data={data} onClose={()=>setDetailOrder(null)}/>}
@@ -939,18 +939,26 @@ const THEO_FAQ=[
  {keys:["histórico","relatório","buscar encomenda","rastreio","nota fiscal"],title:"Histórico e pesquisa",answer:"Use a busca na área de encomendas para localizar por código The Door, rastreio, nota fiscal, morador ou apartamento. Os registros concluídos permanecem no histórico."},
  {keys:["foto","imagem","excluir foto","armazenamento"],title:"Fotos e armazenamento",answer:"As fotos fazem parte do registro do pacote. A política de retenção prevê análise após 30 dias da retirada ou entrega. A exclusão depende da autorização do administrador e não deve apagar o histórico textual."}
 ];
-function getTheoAnswer(message){
- const q=String(message||"").toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g,"");
- const hit=THEO_FAQ.find(item=>item.keys.some(k=>q.includes(k.normalize("NFD").replace(/[\u0300-\u036f]/g,""))));
+function normalizeTheoText(value){return String(value||"").toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g,"");}
+function getTheoAnswer(message,knowledge=[]){
+ const q=normalizeTheoText(message);
+ const dynamic=(knowledge||[]).filter(item=>item.active!==false).map(item=>({...item,keys:Array.isArray(item.keywords)?item.keywords:String(item.keywords||"").split(",").map(x=>x.trim()).filter(Boolean)}));
+ const all=[...dynamic,...THEO_FAQ];
+ const hit=all.find(item=>(item.keys||[]).some(k=>{const key=normalizeTheoText(k);return key.length>2&&q.includes(key)}));
  return hit?{title:hit.title,text:hit.answer}:null;
 }
-function TheoSupport({user,tenantId,tenantName}){
- const [open,setOpen]=useState(false),[draft,setDraft]=useState(""),[messages,setMessages]=useState([{from:"theo",text:"Olá! Sou o Theo, assistente virtual do The Door. Em que posso ajudar?"}]),[busy,setBusy]=useState(false),[tickets,setTickets]=useState([]);
+const THEO_TAB_NAMES={home:"Início",pending:"Pendências",orders:"Encomendas",correspondence:"Correspondências",notifications:"Avisos",residents:"Moradores"};
+function TheoSupport({user,tenantId,tenantName,currentTab="home"}){
+ const [open,setOpen]=useState(false),[draft,setDraft]=useState(""),[messages,setMessages]=useState([{from:"theo",text:"Olá! Sou o Theo, assistente virtual do The Door. Em que posso ajudar?"}]),[busy,setBusy]=useState(false),[tickets,setTickets]=useState([]),[knowledge,setKnowledge]=useState([]);
  useEffect(()=>{
   if(!user?.uid)return;
   const q=query(collection(db,"suporte_tickets"),where("uid","==",user.uid));
   return onSnapshot(q,snap=>setTickets(snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(b.createdAt?.seconds||0)-(a.createdAt?.seconds||0))),()=>{});
  },[user?.uid]);
+ useEffect(()=>{
+  const activeQuery=query(collection(db,"theo_knowledge"),where("active","==",true));
+  return onSnapshot(activeQuery,snap=>setKnowledge(snap.docs.map(d=>({id:d.id,...d.data()}))),()=>setKnowledge([]));
+ },[]);
  useEffect(()=>{
   const latest=tickets.find(t=>t.status==="answered"&&t.response&&!messages.some(m=>m.from==="moderator"&&m.ticketId===t.id));
   if(latest)setMessages(m=>[...m,{from:"theo",text:"Recebi uma resposta do moderador do The Door:",ticketId:latest.id},{from:"moderator",text:latest.response,ticketId:latest.id}]);
@@ -958,8 +966,12 @@ function TheoSupport({user,tenantId,tenantName}){
  async function send(textOverride){
   const text=String(textOverride??draft).trim();if(!text||busy)return;
   setMessages(m=>[...m,{from:"user",text}]);setDraft("");
-  const answer=getTheoAnswer(text);
-  if(answer){setMessages(m=>[...m,{from:"theo",text:answer.text}]);return;}
+  const answer=getTheoAnswer(text,knowledge);
+  if(answer){
+   const context=THEO_TAB_NAMES[currentTab]||"The Door";
+   const contextual=/\b(aqui|nessa tela|nesta tela|onde estou)\b/i.test(text)?` Você está na seção ${context}.`:"";
+   setMessages(m=>[...m,{from:"theo",text:answer.text+contextual}]);return;
+  }
   setBusy(true);
   try{
    if(!tenantId)throw new Error("Condomínio não identificado");
@@ -999,6 +1011,23 @@ function OwnerSupportInbox({user}){
   <div className="owner-support-list"><div className="owner-support-list-head"><b>Caixa de entrada</b><small>{tickets.length} atendimento(s)</small></div>{tickets.length===0?<small>Nenhuma dúvida recebida até o momento.</small>:tickets.map(t=><article key={t.id} className="owner-support-ticket"><div><b>{t.question||"Dúvida sem texto"}</b><small>{t.userName||t.userEmail||"Usuário"} · {t.condominioNome||t.condominioId||"Condomínio"} · {t.createdAt?.toDate?t.createdAt.toDate().toLocaleString("pt-BR"):"agora"}</small><span className={"support-status "+t.status}>{t.status==="open"?"Aguardando resposta":t.status==="answered"?"Respondido":"Encerrado"}</span></div><div className="owner-support-actions"><button onClick={()=>{setSelected(t);setReply(t.response||"")}}>Abrir</button>{t.status!=="closed"&&<button onClick={()=>closeTicket(t)}>Encerrar</button>}</div></article>)}</div>
   {selected&&<div className="support-reply-panel"><b>Responder: {selected.userName||selected.userEmail}</b><p>{selected.question}</p><textarea rows="4" value={reply} onChange={e=>setReply(e.target.value)} placeholder="Digite sua orientação para o usuário..."/><div><button onClick={()=>setSelected(null)}>Cancelar</button><button className="primary" disabled={busy||!reply.trim()} onClick={answer}>{busy?"Enviando...":"Enviar resposta"}</button></div></div>}
   <small className="owner-support-foot">{answered.length} respondido(s) · {tickets.filter(t=>t.status==="closed").length} encerrado(s)</small>
+ </section>;
+}
+function TheoKnowledgeAdmin(){
+ const [items,setItems]=useState([]),[title,setTitle]=useState(""),[keywords,setKeywords]=useState(""),[answer,setAnswer]=useState(""),[editing,setEditing]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState(""),[success,setSuccess]=useState("");
+ useEffect(()=>onSnapshot(collection(db,"theo_knowledge"),snap=>setItems(snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>String(a.title||"").localeCompare(String(b.title||""),"pt-BR"))),e=>setError("Não foi possível carregar a base do Theo. ("+(e.code||"erro")+")")),[]);
+ function reset(){setTitle("");setKeywords("");setAnswer("");setEditing(null)}
+ function edit(item){setEditing(item.id);setTitle(item.title||"");setKeywords(Array.isArray(item.keywords)?item.keywords.join(", "):String(item.keywords||""));setAnswer(item.answer||"");setSuccess("")}
+ async function save(e){e.preventDefault();if(!title.trim()||!keywords.trim()||!answer.trim())return;setBusy(true);setError("");setSuccess("");try{const payload={title:title.trim(),keywords:keywords.split(",").map(x=>x.trim()).filter(Boolean),answer:answer.trim(),active:true,updatedAt:serverTimestamp()};if(editing)await updateDoc(doc(db,"theo_knowledge",editing),payload);else await addDoc(collection(db,"theo_knowledge"),{...payload,createdAt:serverTimestamp()});setSuccess(editing?"Orientação atualizada.":"Nova orientação publicada para o Theo.");reset()}catch(e){setError("Não foi possível salvar. Confira as regras do Firestore. ("+(e.code||"erro")+")")}finally{setBusy(false)}}
+ async function seedDefaults(){if(items.length){setError("A base já possui orientações. Adicione novas respostas manualmente para evitar duplicidade.");return}setBusy(true);setError("");try{await Promise.all(THEO_FAQ.map(item=>addDoc(collection(db,"theo_knowledge"),{title:item.title,keywords:item.keys,answer:item.answer,active:true,createdAt:serverTimestamp(),updatedAt:serverTimestamp(),source:"starter"})));setSuccess("Respostas iniciais adicionadas. Agora você pode editar cada orientação.")}catch(e){setError("Não foi possível adicionar as orientações iniciais. ("+(e.code||"erro")+")")}finally{setBusy(false)}}
+ async function toggle(item){try{await updateDoc(doc(db,"theo_knowledge",item.id),{active:item.active===false,updatedAt:serverTimestamp()})}catch(e){setError("Não foi possível alterar a publicação.")}}
+ async function remove(item){if(!window.confirm("Excluir esta orientação da base do Theo?"))return;try{await deleteDoc(doc(db,"theo_knowledge",item.id));if(editing===item.id)reset()}catch(e){setError("Não foi possível excluir a orientação.")}}
+ return <section className="theo-knowledge card">
+  <div className="theo-knowledge-head"><div><span className="eyebrow">INTELIGÊNCIA DO THEO</span><h2>Base de conhecimento</h2><p>Cadastre orientações oficiais. O Theo usará as respostas ativas e encaminhará o que não reconhecer.</p></div><div className="theo-knowledge-count"><b>{items.filter(x=>x.active!==false).length}</b><small>ativas</small></div></div>
+  {error&&<p className="admin-error">{error}</p>}{success&&<p className="theo-knowledge-success">{success}</p>}
+  {items.length===0&&<button type="button" className="theo-knowledge-seed" disabled={busy} onClick={seedDefaults}>Adicionar respostas iniciais do Theo</button>}
+  <form className="theo-knowledge-form" onSubmit={save}><b>{editing?"Editar orientação":"Adicionar orientação"}</b><label>Título<input value={title} onChange={e=>setTitle(e.target.value)} placeholder="Ex.: Como cadastrar uma encomenda" required/></label><label>Palavras-chave<input value={keywords} onChange={e=>setKeywords(e.target.value)} placeholder="encomenda, pacote, cadastrar pacote" required/><small>Separe por vírgulas. Use expressões que o usuário provavelmente escreverá.</small></label><label>Resposta oficial<textarea rows="4" value={answer} onChange={e=>setAnswer(e.target.value)} placeholder="Explique o procedimento de forma simples e objetiva..." required/></label><div className="theo-knowledge-form-actions"><button type="button" onClick={reset}>Limpar</button><button className="primary" disabled={busy||!title.trim()||!keywords.trim()||!answer.trim()}>{busy?"Salvando...":editing?"Salvar alterações":"Publicar orientação"}</button></div></form>
+  <div className="theo-knowledge-list"><div className="theo-knowledge-list-head"><b>Orientações cadastradas</b><small>{items.length} registro(s)</small></div>{items.length===0?<p>Nenhuma orientação cadastrada. As respostas iniciais do Theo continuam funcionando.</p>:items.map(item=><article key={item.id}><div><b>{item.title}</b><small>{(item.keywords||[]).join(" · ")}</small><p>{item.answer}</p><span className={item.active===false?"inactive":"active"}>{item.active===false?"Desativada":"Publicada"}</span></div><div className="theo-knowledge-actions"><button onClick={()=>edit(item)}>Editar</button><button onClick={()=>toggle(item)}>{item.active===false?"Ativar":"Desativar"}</button><button onClick={()=>remove(item)}>Excluir</button></div></article>)}</div>
  </section>;
 }
 function OwnerAdmin({user,onLogout}){
@@ -1058,7 +1087,8 @@ function OwnerAdmin({user,onLogout}){
   <main>
    <div className="hero"><div><span className="eyebrow">CENTRAL DA PLATAFORMA</span><h1>Administração The Door</h1><p>Gerencie condomínios, licenças e cobranças em um só lugar.</p></div><div className="hero-buttons"><button onClick={load}><RefreshCw/> Atualizar</button><button className="primary" onClick={openNew}><Plus/> Novo condomínio</button></div></div>
    {error&&<p className="admin-error">{error}</p>}
-   <OwnerSupportInbox user={user}/> 
+   <OwnerSupportInbox user={user}/>
+   <TheoKnowledgeAdmin/> 
    <section className="admin-overview">
     <div className="admin-section-head"><div><span className="eyebrow">VISÃO GERAL</span><h2>Operação da plataforma</h2><p>Acompanhe condomínios, licenças, acessos e receita em um único painel.</p></div></div>
     <div className="stats admin-stats">
