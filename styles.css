@@ -653,3 +653,24 @@ nav button.active{
 .theo-knowledge-success{padding:10px 12px;border-radius:9px;background:#203b2b;color:#a9e0b9;font-size:12px}.theo-knowledge-list{margin-top:18px}.theo-knowledge-list-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}.theo-knowledge-list-head small{color:#b8ad9a;font-size:11px}.theo-knowledge-list article{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:13px 0;border-top:1px solid #514333}.theo-knowledge-list article>div:first-child{min-width:0}.theo-knowledge-list article b{font-size:13px}.theo-knowledge-list article small{display:block;color:#d2b77f;font-size:10px;margin-top:4px}.theo-knowledge-list article p{font-size:12px;color:#c8bdac;line-height:1.5;margin:7px 0}.theo-knowledge-list article span{font-size:10px}.theo-knowledge-list article span.active{color:#8bd4a3}.theo-knowledge-list article span.inactive{color:#d0a5a0}.theo-knowledge-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;flex:0 0 auto}.theo-knowledge-actions button{padding:7px 9px;font-size:10px}
 @media(max-width:600px){.theo-knowledge{padding:14px}.theo-knowledge-list article{flex-direction:column}.theo-knowledge-actions{width:100%;justify-content:flex-start}.theo-knowledge-actions button{flex:1}.theo-knowledge-form-actions button{flex:1}}
 .theo-knowledge-seed{margin-top:15px;padding:10px 13px;border-radius:9px;background:#49371e;border:1px solid #b98b3e;color:#f0c96c;font-weight:700;font-size:12px}
+
+
+/* Central unificada de notificações */
+.door-notification-hub{position:fixed;right:18px;bottom:160px;z-index:79;font-family:inherit}
+.door-notification-launcher{position:relative;display:flex;align-items:center;gap:8px;padding:9px 16px 9px 12px;border-radius:999px;background:#26221c;color:#f7e7c4;border:1px solid #80612e;box-shadow:0 7px 24px #0009;font-weight:800}
+.door-notification-icon{font-size:23px;line-height:1;color:#e5b94d}
+.door-notification-launcher i{position:absolute;right:-5px;top:-7px;min-width:19px;height:19px;padding:0 4px;display:grid;place-items:center;border-radius:99px;background:#bd3028;color:white;font-size:10px;font-style:normal;border:2px solid #17130e}
+.door-notification-panel{position:absolute;right:0;bottom:55px;width:min(370px,calc(100vw - 28px));max-height:min(560px,calc(100vh - 180px));display:flex;flex-direction:column;overflow:hidden;border:1px solid #8d6b35;border-radius:18px;background:#211e19;color:#f8f1e5;box-shadow:0 18px 55px #000a}
+.door-notification-panel>header{display:flex;align-items:center;justify-content:space-between;padding:15px 16px;background:linear-gradient(120deg,#3b291a,#694a2a);border-bottom:1px solid #70552e}
+.door-notification-panel>header div{display:flex;flex-direction:column;gap:4px}.door-notification-panel>header small{font-size:11px;color:#e3d3b6}
+.door-notification-panel>header button{background:transparent;color:#fff;font-size:25px}
+.door-notification-items{padding:10px;overflow:auto;display:flex;flex-direction:column;gap:8px}
+.door-notification-items article{display:flex;align-items:flex-start;gap:10px;padding:12px;border:1px solid #4f4230;border-radius:12px;background:#2b261f}
+.door-notification-symbol{font-size:21px}
+.door-notification-items article>div{flex:1;min-width:0;display:flex;flex-direction:column;gap:5px}
+.door-notification-items article b{font-size:12px}.door-notification-items article small{font-size:11px;color:#c9bdab;line-height:1.4}
+.door-notification-items article strong{min-width:22px;height:22px;display:grid;place-items:center;border-radius:50%;background:#61471f;color:#f7d88e;font-size:11px}
+.door-notification-items article button{align-self:flex-start;background:transparent;color:#f0c96c;text-decoration:underline;font-size:11px;padding:2px 0}
+.door-notification-empty{padding:28px 10px;text-align:center;color:#c6bba8;font-size:13px}
+.door-notification-panel>footer{padding:10px 14px;border-top:1px solid #4b3d2a;color:#a99c89;font-size:10px}
+@media(max-width:600px){.door-notification-hub{right:12px;bottom:151px}.door-notification-panel{bottom:54px}}

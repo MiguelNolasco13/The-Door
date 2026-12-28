@@ -318,7 +318,7 @@ async function provisionInvitedUser(firebaseUser){
 }
 
 function AppContent({user,onLogout}){
- const [data,setData]=useState(initial); const [tab,setTab]=useState("home"); const [query,setQuery]=useState("");
+ const [data,setData]=useState(initial); const [tab,setTab]=useState("home"); const [query,setQuery]=useState(""); const [supportOpen,setSupportOpen]=useState(false);
  const [showAdd,setShowAdd]=useState(false); const [showResidentImport,setShowResidentImport]=useState(false); const [residentImportPreview,setResidentImportPreview]=useState(null); const [showCorrespondence,setShowCorrespondence]=useState(false); const [sharingCorrespondence,setSharingCorrespondence]=useState(null); const [identifyingCorrespondence,setIdentifyingCorrespondence]=useState(null); const [menuOpen,setMenuOpen]=useState(false); const [showResident,setShowResident]=useState(false); const [residentEdit,setResidentEdit]=useState(null); const [residentUnit,setResidentUnit]=useState(null); const [showCourier,setShowCourier]=useState(false); const [scan,setScan]=useState(false); const [qrOrder,setQrOrder]=useState(null); const [pickupReceiptOrders,setPickupReceiptOrders]=useState([]);
  const [notice,setNotice]=useState(""); const [detailOrder,setDetailOrder]=useState(null); const [editingNotification,setEditingNotification]=useState(null); const [editingCorrespondenceNotification,setEditingCorrespondenceNotification]=useState(null); const [selectedOrderIds,setSelectedOrderIds]=useState([]); const [identifyingOrder,setIdentifyingOrder]=useState(null);
  const [tenantId,setTenantId]=useState(""); const [tenantName,setTenantName]=useState(""); const [cloudReady,setCloudReady]=useState(false); const [cloudError,setCloudError]=useState("");
@@ -647,7 +647,7 @@ function confirmResidentImport(){
    {tab==="couriers"&&<><SectionTitle icon={<Truck/>} title="Entregadores"/><div className="toolbar"><button className="primary" onClick={()=>setShowCourier(true)}><Plus/> Cadastrar entregador</button></div><div className="cards">{data.couriers.map(c=><div className="card" key={c.id}><b>{c.name}</b><small>{c.company||"Sem empresa"} • {c.phone||"Sem telefone"}</small><small>Documento: {c.doc||"—"} • Placa: {c.plate||"—"}</small></div>)}</div></>}
    {tab==="history"&&<><SectionTitle icon={<History/>} title="Histórico de movimentações"/><div className="toolbar"><div className="search"><Search/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar código The Door, rastreio, nota fiscal, morador ou apartamento..."/></div></div><OrderList orders={orders.filter(o=>["Retirada","Encaminhada à portaria"].includes(o.status)&&matchesSearch({...o,address:displayUnit(o.block,o.apt)},query))} data={data} onWhats={sendWhatsApp} onDeliver={deliver} onDelete={removeOrder} onShowQr={setQrOrder} onShowDetails={setDetailOrder} onConfirmPickup={sendPickupConfirmation}/></>}
   </main>
-  <TheoSupport user={user} tenantId={tenantId} tenantName={tenantName} currentTab={tab}/>
+  <TheoSupport user={user} tenantId={tenantId} tenantName={tenantName} currentTab={tab} open={supportOpen} setOpen={setSupportOpen}/>\n  <AppNotificationHub user={user} tenantId={tenantId} pendingDispatchCount={totalNotificationQueue} onOpenSupport={()=>setSupportOpen(true)} onOpenDispatch={()=>setTab("notifications")} />
   <nav className="bottom-nav">{[["home","Início",Home],["pending","Pendências",Clock],["orders","Encomendas",PackagePlus],["correspondence","Cartas",Mail],["menu","Menu",Menu]].map(([k,l,I])=><button className={tab===k?"active":""} onClick={()=>k==="menu"?setMenuOpen(true):setTab(k)} key={k}><span className="bottom-nav-icon"><I/>{k==="pending"&&totalNotificationQueue>0&&<span className="bottom-notification-count">{totalNotificationQueue>99?"99+":totalNotificationQueue}</span>}</span><span>{l}</span></button>)}</nav>
   {menuOpen&&<div className="menu-overlay" onClick={()=>setMenuOpen(false)}><div className="side-menu" onClick={e=>e.stopPropagation()}><div className="side-menu-head"><div><b>Menu</b><small>{tenantName||"Condomínio"}</small></div><button onClick={()=>setMenuOpen(false)}><X/></button></div><button className="menu-notifications" onClick={()=>{setTab("notifications");setMenuOpen(false)}}><MessageSquare/> <span>Avisos</span>{totalNotificationQueue>0&&<span className="notification-count">{totalNotificationQueue>99?"99+":totalNotificationQueue}</span>}</button><button onClick={()=>{setTab("residents");setMenuOpen(false)}}><Users/> Moradores</button><button onClick={()=>{setShowResidentImport(true);setMenuOpen(false)}}><Upload/> Importar moradores</button><button onClick={()=>{setTab("couriers");setMenuOpen(false)}}><Truck/> Entregadores</button><button onClick={()=>{setTab("history");setMenuOpen(false)}}><Clock/> Histórico</button><div className="menu-divider"/><button onClick={onLogout}><LogOut/> Sair</button></div></div>}
   {detailOrder&&<OrderDetailsModal order={detailOrder} data={data} onClose={()=>setDetailOrder(null)}/>}
@@ -948,6 +948,43 @@ function getTheoAnswer(message,knowledge=[]){
  return hit?{title:hit.title,text:hit.answer}:null;
 }
 const THEO_TAB_NAMES={home:"Início",pending:"Pendências",orders:"Encomendas",correspondence:"Correspondências",notifications:"Avisos",residents:"Moradores"};
+
+function AppNotificationHub({user,tenantId,pendingDispatchCount=0,onOpenSupport,onOpenDispatch}){
+ const [open,setOpen]=useState(false),[tickets,setTickets]=useState([]),[cleanup,setCleanup]=useState(null),[announcements,setAnnouncements]=useState([]);
+ useEffect(()=>{
+  if(!user?.uid)return;
+  const q=query(collection(db,"suporte_tickets"),where("uid","==",user.uid));
+  return onSnapshot(q,snap=>setTickets(snap.docs.map(d=>({id:d.id,...d.data()}))),()=>{});
+ },[user?.uid]);
+ useEffect(()=>{
+  if(!tenantId)return;
+  const ref=doc(db,"condominios",tenantId,"fotos_limpeza","solicitacao_atual");
+  return onSnapshot(ref,snap=>setCleanup(snap.exists()?snap.data():null),()=>setCleanup(null));
+ },[tenantId]);
+ useEffect(()=>{
+  if(!tenantId)return;
+  const q=query(collection(db,"condominios",tenantId,"avisos"),where("active","==",true));
+  return onSnapshot(q,snap=>setAnnouncements(snap.docs.map(d=>({id:d.id,...d.data()}))),()=>setAnnouncements([]));
+ },[tenantId]);
+ const openTickets=tickets.filter(t=>t.status==="open").length;
+ const answeredTickets=tickets.filter(t=>t.status==="answered").length;
+ const photoPending=cleanup&&["pending","approved","processing"].includes(cleanup.status)?1:0;
+ const count=Number(pendingDispatchCount||0)+openTickets+answeredTickets+photoPending+announcements.length;
+ return <div className="door-notification-hub">
+  <button className="door-notification-launcher" onClick={()=>setOpen(v=>!v)} aria-label="Abrir central de notificações"><span className="door-notification-icon">♧</span><span>Central</span>{count>0&&<i>{count>99?"99+":count}</i>}</button>
+  {open&&<section className="door-notification-panel">
+   <header><div><b>Central de notificações</b><small>Todos os avisos do seu The Door</small></div><button onClick={()=>setOpen(false)}>×</button></header>
+   <div className="door-notification-items">
+    <article><span className="door-notification-symbol">📦</span><div><b>Avisos de encomendas e cartas</b><small>{pendingDispatchCount} aviso(s) aguardando envio ao morador.</small><button onClick={()=>{setOpen(false);onOpenDispatch?.()}}>Ver avisos</button></div><strong>{pendingDispatchCount}</strong></article>
+    <article><span className="door-notification-symbol">💬</span><div><b>Suporte Theo</b><small>{openTickets} chamado(s) aguardando o moderador · {answeredTickets} resposta(s) recebida(s).</small><button onClick={()=>{setOpen(false);onOpenSupport?.()}}>Abrir conversa com Theo</button></div><strong>{openTickets+answeredTickets}</strong></article>
+    {photoPending>0&&<article><span className="door-notification-symbol">🖼️</span><div><b>Revisão de fotos</b><small>{cleanup.count||0} foto(s) aguardando autorização do administrador.</small></div><strong>{cleanup.count||0}</strong></article>}
+    {announcements.map(a=><article key={a.id}><span className="door-notification-symbol">📢</span><div><b>{a.title||"Aviso administrativo"}</b><small>{a.message||""}</small></div><strong>!</strong></article>)}
+    {count===0&&<div className="door-notification-empty">Você está em dia! Não há avisos pendentes.</div>}
+   </div>
+   <footer>As notificações são atualizadas automaticamente pelo Firestore.</footer>
+  </section>}
+ </div>;
+}
 function TheoSupport({user,tenantId,tenantName,currentTab="home"}){
  const [open,setOpen]=useState(false),[draft,setDraft]=useState(""),[messages,setMessages]=useState([{from:"theo",text:"Olá! Sou o Theo, assistente virtual do The Door. Em que posso ajudar?"}]),[busy,setBusy]=useState(false),[tickets,setTickets]=useState([]),[knowledge,setKnowledge]=useState([]);
  useEffect(()=>{
