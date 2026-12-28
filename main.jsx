@@ -12,9 +12,48 @@ import brandIcon from "./the-door-icon.png";
 
 const initial={residents:[],couriers:[],orders:[],correspondences:[]};
 // Mantém no Firestore apenas URLs do Firebase Storage; data URLs locais não são persistidas.
-function stripPhotos(value){const keepRemote=(item)=>{const {photo,...rest}=item||{};return photo&&/^https?:\/\//i.test(photo)?{...rest,photo}:rest;};return {residents:value.residents||[],couriers:value.couriers||[],orders:(value.orders||[]).map(keepRemote),correspondences:(value.correspondences||[]).map(keepRemote)};}
+function stripPhotos(value){const keepRemote=(item)=>{const {photo,photoRef,...rest}=item||{};if(photoRef)return {...rest,photo:photoRef};return photo&&(/^https?:\/\//i.test(photo)||/^firestore-photo:/i.test(photo))?{...rest,photo}:rest;};return {residents:value.residents||[],couriers:value.couriers||[],orders:(value.orders||[]).map(keepRemote),correspondences:(value.correspondences||[]).map(keepRemote)};}
 function mergeLocalPhotos(cloud,current){return {...cloud,orders:(cloud.orders||[]).map(o=>o.photo?o:((current.orders||[]).find(x=>x.id===o.id&&x.photo)?{...o,photo:(current.orders||[]).find(x=>x.id===o.id).photo}:o)),correspondences:(cloud.correspondences||[]).map(c=>c.photo?c:((current.correspondences||[]).find(x=>x.id===c.id&&x.photo)?{...c,photo:(current.correspondences||[]).find(x=>x.id===c.id).photo}:c))};}
-async function persistPhoto(dataUrl,condominioId,category,itemId){if(!dataUrl)return "";if(/^https?:\/\//i.test(dataUrl))return dataUrl;if(!storage)throw new Error("FIREBASE_STORAGE_NOT_CONFIGURED");const path=`condominios/${condominioId}/${category}/${itemId}.jpg`;const target=storageRef(storage,path);await uploadString(target,dataUrl,"data_url",{contentType:"image/jpeg"});return await getDownloadURL(target);}
+async function compressPhotoForFirestore(dataUrl,maxBytes=135*1024){
+ const image=new Image();
+ await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=()=>reject(new Error("PHOTO_DECODE_FAILED"));image.src=dataUrl;});
+ const canvas=document.createElement("canvas");
+ const scale=Math.min(1,1500/Math.max(image.width,image.height));
+ canvas.width=Math.max(1,Math.round(image.width*scale));canvas.height=Math.max(1,Math.round(image.height*scale));
+ const ctx=canvas.getContext("2d");ctx.drawImage(image,0,0,canvas.width,canvas.height);
+ let quality=.72,result=canvas.toDataURL("image/jpeg",quality);
+ while(Math.ceil((result.length-"data:image/jpeg;base64,".length)*.75)>maxBytes&&quality>.35){quality-=.08;result=canvas.toDataURL("image/jpeg",quality);}
+ if(Math.ceil((result.length-"data:image/jpeg;base64,".length)*.75)>maxBytes)throw new Error("PHOTO_TOO_LARGE_FOR_FIRESTORE");
+ return result;
+}
+async function persistPhoto(dataUrl,condominioId,category,itemId){
+ if(!dataUrl)return "";
+ if(/^https?:\/\//i.test(dataUrl)||/^firestore-photo:/i.test(dataUrl))return dataUrl;
+ const path=`condominios/${condominioId}/${category}/${itemId}.jpg`;
+ try{
+  if(!storage)throw new Error("FIREBASE_STORAGE_NOT_CONFIGURED");
+  const target=storageRef(storage,path);
+  await uploadString(target,dataUrl,"data_url",{contentType:"image/jpeg"});
+  return await getDownloadURL(target);
+ }catch(storageError){
+  console.warn("Firebase Storage indisponível; tentando salvar foto no Firestore.",storageError);
+  const compressed=await compressPhotoForFirestore(dataUrl);
+  const photoDocId=`${category}_${itemId}`;
+  await setDoc(doc(db,"condominios",condominioId,"fotos",photoDocId),{photo:compressed,category,itemId,updatedAt:serverTimestamp()});
+  return `firestore-photo:${photoDocId}`;
+ }
+}
+async function hydrateFirestorePhotos(value,condominioId){
+ const hydrate=async item=>{
+  const photo=item?.photo||"";
+  if(!photo.startsWith("firestore-photo:"))return item;
+  const photoDocId=photo.slice("firestore-photo:".length);
+  const snap=await getDoc(doc(db,"condominios",condominioId,"fotos",photoDocId));
+  return snap.exists()?{...item,photo:snap.data().photo||"",photoRef:photo}:{...item,photo:"",photoRef:photo};
+ };
+ const [orders,correspondences]=await Promise.all([Promise.all((value.orders||[]).map(hydrate)),Promise.all((value.correspondences||[]).map(hydrate))]);
+ return {...value,orders,correspondences};
+}
 
 
 function uid(p="id"){return p+"-"+Date.now()+"-"+Math.random().toString(36).slice(2,7)}
@@ -466,9 +505,11 @@ function AppContent({user,onLogout}){
       return;
      }
      const cloud=snap.data(); const clean={residents:Array.isArray(cloud.residents)?cloud.residents:[],couriers:Array.isArray(cloud.couriers)?cloud.couriers:[],orders:Array.isArray(cloud.orders)?cloud.orders:[],correspondences:Array.isArray(cloud.correspondences)?cloud.correspondences:[]};
+     let hydrated=clean;
+     try{hydrated=await hydrateFirestorePhotos(clean,cid);}catch(photoError){console.warn("Não foi possível carregar algumas fotos armazenadas no Firestore.",photoError);}
      lastCloudJson.current=JSON.stringify(stripPhotos(clean));
      applyingCloud.current=true;
-     setData(current=>mergeLocalPhotos(clean,current));
+     setData(current=>mergeLocalPhotos(hydrated,current));
      setCloudError(""); setCloudReady(true);
      Promise.resolve().then(()=>{applyingCloud.current=false;});
     },e=>{if(active)setCloudError("Falha ao sincronizar com o Firestore. Confira as regras e o vínculo do usuário.");});
@@ -771,7 +812,8 @@ function confirmResidentImport(){
    {tab==="couriers"&&<><SectionTitle icon={<Truck/>} title="Entregadores"/><div className="toolbar"><button className="primary" onClick={()=>setShowCourier(true)}><Plus/> Cadastrar entregador</button></div><div className="cards">{data.couriers.map(c=><div className="card" key={c.id}><b>{c.name}</b><small>{c.company||"Sem empresa"} • {c.phone||"Sem telefone"}</small><small>Documento: {c.doc||"—"} • Placa: {c.plate||"—"}</small></div>)}</div></>}
    {tab==="history"&&<><SectionTitle icon={<History/>} title="Histórico de movimentações"/><div className="toolbar"><div className="search"><Search/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar código The Door, rastreio, nota fiscal, morador ou apartamento..."/></div></div><OrderList orders={orders.filter(o=>["Retirada","Encaminhada à portaria"].includes(o.status)&&matchesSearch({...o,address:displayUnit(o.block,o.apt)},query))} data={data} onWhats={sendWhatsApp} onDeliver={deliver} onDelete={removeOrder} onShowQr={setQrOrder} onShowDetails={setDetailOrder} onConfirmPickup={sendPickupConfirmation}/></>}
   </main>
-  <TheoSupport user={user} tenantId={tenantId} tenantName={tenantName} currentTab={tab} open={supportOpen} setOpen={setSupportOpen}/>\n  <AppNotificationHub user={user} tenantId={tenantId} pendingDispatchCount={totalNotificationQueue} onOpenSupport={()=>setSupportOpen(true)} onOpenDispatch={()=>setTab("notifications")} />
+  {!showAdd&&<TheoSupport user={user} tenantId={tenantId} tenantName={tenantName} currentTab={tab} open={supportOpen} setOpen={setSupportOpen}/>}
+  {!showAdd&&<AppNotificationHub user={user} tenantId={tenantId} pendingDispatchCount={totalNotificationQueue} onOpenSupport={()=>setSupportOpen(true)} onOpenDispatch={()=>setTab("notifications")} />}
   <nav className="bottom-nav">{[["home","Início",Home],["pending","Pendências",Clock],["orders","Encomendas",PackagePlus],["correspondence","Cartas",Mail],["menu","Menu",Menu]].map(([k,l,I])=><button className={tab===k?"active":""} onClick={()=>k==="menu"?setMenuOpen(true):setTab(k)} key={k}><span className="bottom-nav-icon"><I/>{k==="pending"&&totalNotificationQueue>0&&<span className="bottom-notification-count">{totalNotificationQueue>99?"99+":totalNotificationQueue}</span>}</span><span>{l}</span></button>)}</nav>
   {menuOpen&&<div className="menu-overlay" onClick={()=>setMenuOpen(false)}><div className="side-menu" onClick={e=>e.stopPropagation()}><div className="side-menu-head"><div><b>Menu</b><small>{tenantName||"Condomínio"}</small></div><button onClick={()=>setMenuOpen(false)}><X/></button></div><button className="menu-notifications" onClick={()=>{setTab("notifications");setMenuOpen(false)}}><MessageSquare/> <span>Avisos</span>{totalNotificationQueue>0&&<span className="notification-count">{totalNotificationQueue>99?"99+":totalNotificationQueue}</span>}</button><button onClick={()=>{setTab("residents");setMenuOpen(false)}}><Users/> Moradores</button><button onClick={()=>{setShowResidentImport(true);setMenuOpen(false)}}><Upload/> Importar moradores</button><button onClick={()=>{setTab("couriers");setMenuOpen(false)}}><Truck/> Entregadores</button><button onClick={()=>{setTab("history");setMenuOpen(false)}}><Clock/> Histórico</button><div className="menu-divider"/><button onClick={onLogout}><LogOut/> Sair</button></div></div>}
   {detailOrder&&<OrderDetailsModal order={detailOrder} data={data} onClose={()=>setDetailOrder(null)}/>}
@@ -842,7 +884,7 @@ function AddOrder({data,onClose,onSave}){
   if(!photo){setError("Tire a foto da etiqueta para receber a encomenda.");return}
   setBusy(true);setError("");
   try{await onSave({residentId:"",courier:"",tracking:"",description:"",observations:"",notificationChoice:"later",messageTemplate:"Olá, {morador}! Sua encomenda {codigo} está disponível para retirada na portaria. Informe o código {rastreio} ao atendente. Obrigado!",photo,residentName:"",address:"",identificationStatus:"pending"});}
-  catch(e){console.error(e);setError(e.code==="storage/unauthorized"?"O Firebase Storage bloqueou o envio. Publique as regras de Storage fornecidas no ZIP.":"Não foi possível salvar a foto na nuvem. Confira se o Firebase Storage está ativado.");}
+  catch(e){console.error("Falha ao salvar foto da encomenda:",e);const code=e?.code||e?.message||"erro-desconhecido";setError(code==="permission-denied"?"O Firestore bloqueou o salvamento da foto. Atualize as regras do Firestore incluídas nesta versão.":code==="PHOTO_TOO_LARGE_FOR_FIRESTORE"?"A foto ainda ficou muito grande após a compressão. Tire outra foto mais próxima da etiqueta.":`Não foi possível salvar a foto (${code}). Confira a conexão e as regras do Firebase.`);}
   finally{setBusy(false)}
  }
 

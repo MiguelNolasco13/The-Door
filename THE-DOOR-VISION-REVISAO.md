@@ -27,3 +27,12 @@ O ZIP foi verificado quanto à integridade. O build Vite ainda não foi executad
 - Se OCR e código de barras divergirem, o The Door exibe os dois valores e alerta para revisão; não escolhe silenciosamente.
 - Em navegadores sem suporte, a leitura OCR continua funcionando e a interface informa a limitação.
 - Não registra encomenda automaticamente e não envia mensagem ao morador.
+
+
+## Correção: salvamento de fotos e formulário de recebimento
+- O envio tenta primeiro o Firebase Storage.
+- Se Storage estiver indisponível ou negar o envio, a foto é redimensionada/comprimida e salva em documento separado em `condominios/{condominioId}/fotos/{categoria}_{id}`.
+- A referência da foto fica no registro principal; a imagem é carregada novamente ao sincronizar os dados.
+- As regras do Firestore incluem acesso de membros ativos do próprio condomínio à subcoleção `fotos`.
+- Os botões flutuantes Central e Theo ficam ocultos enquanto o modal de recebimento está aberto.
+- O erro de salvamento passa a exibir o código/motivo para facilitar diagnóstico.

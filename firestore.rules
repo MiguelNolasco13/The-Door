@@ -58,6 +58,41 @@ service cloud.firestore {
       match /dados/{docId} {
         allow read, write: if isOwner() || hasActiveMembership(condominioId);
       }
+      // Fotos compactadas em documentos separados como alternativa ao Storage.
+      match /fotos/{fotoId} {
+        allow read, write: if isOwner() || hasActiveMembership(condominioId);
+      }
+      // Avisos administrativos: usuários do condomínio podem visualizar;
+      // somente o proprietário da plataforma publica e gerencia.
+      match /avisos/{avisoId} {
+        allow read: if isOwner() || hasActiveMembership(condominioId);
+        allow create, update, delete: if isOwner();
+      }
+      // Solicitações de retenção: leitura compartilhada para exibir alertas.
+      match /fotos_limpeza/{requestId} {
+        allow read: if isOwner() || hasActiveMembership(condominioId);
+        allow create, update, delete: if isOwner();
+      }
+
+    }
+
+    // Chamados de suporte do Theo: membros criam e leem apenas os próprios chamados;
+    // o proprietário da plataforma pode consultar, responder e encerrar.
+    match /suporte_tickets/{ticketId} {
+      allow create: if hasActiveMembership(request.resource.data.condominioId)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == "open";
+      allow get, list: if isOwner()
+        || (signedIn() && resource.data.uid == request.auth.uid);
+      allow update: if isOwner();
+      allow delete: if false;
+    }
+
+    // Base de conhecimento global do Theo. Usuários dos condomínios só leem artigos publicados.
+    // Somente o proprietário da plataforma pode criar, editar, desativar ou excluir orientações.
+    match /theo_knowledge/{articleId} {
+      allow get, list: if isOwner() || resource.data.active == true;
+      allow create, update, delete: if isOwner();
     }
 
     match /admin_logs/{logId} {
