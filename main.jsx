@@ -135,6 +135,33 @@ function extractTracking(text){
  const candidates=clean.match(/\b[A-Z]{2}\d{8,12}[A-Z]{2}\b/g)||[];
  return candidates.sort((a,b)=>b.length-a.length)[0]||"";
 }
+// Leitura complementar de QR Codes e códigos de barras presentes na fotografia.
+// Quando a API nativa não existe, o OCR continua ativo sem interromper o fluxo.
+async function detectBarcodesFromImage(image){
+ if(typeof window==="undefined" || !("BarcodeDetector" in window)){
+  return {supported:false,values:[],message:"Este navegador não oferece leitura nativa de códigos nesta imagem. A leitura OCR continua ativa."};
+ }
+ try{
+  const supported=typeof window.BarcodeDetector.getSupportedFormats==="function"?await window.BarcodeDetector.getSupportedFormats():["qr_code","code_128","code_39","ean_13","ean_8","itf","upc_a","upc_e","codabar","data_matrix","pdf417","aztec"];
+  const preferred=["qr_code","code_128","code_39","ean_13","ean_8","itf","upc_a","upc_e","codabar","data_matrix","pdf417","aztec"];
+  const formats=preferred.filter(format=>supported.includes(format));
+  if(!formats.length)return {supported:false,values:[],message:"Nenhum formato de código compatível foi encontrado neste navegador."};
+  const detector=new window.BarcodeDetector({formats});
+  const blob=await (await fetch(image)).blob();
+  const bitmap=await createImageBitmap(blob);
+  try{
+   const detected=await detector.detect(bitmap); const values=[];
+   for(const item of detected||[]){const value=String(item.rawValue||"").trim();if(value&&!values.some(x=>x.value===value))values.push({value,format:item.format||"desconhecido"});}
+   return {supported:true,values,message:values.length?"Código(s) lido(s) na imagem.":"Nenhum QR Code ou código de barras foi localizado na imagem."};
+  }finally{bitmap.close?.();}
+ }catch(error){return {supported:true,values:[],message:"Não foi possível ler os códigos desta foto. Confira a imagem e use a conferência manual.",error:String(error?.message||error)};}
+}
+function barcodeTrackingCandidate(values){
+ const strong=/^(?:[A-Z]{2}\d{8,12}[A-Z]{2}|AJ\d{10,20}|[A-Z]{2,4}\d{10,22})$/i;
+ const matches=(values||[]).filter(item=>strong.test(String(item.value||"").replace(/\s+/g,"")));
+ return matches.length===1?String(matches[0].value).replace(/\s+/g,"").toUpperCase():"";
+}
+
 function extractInvoice(text){
  const raw=String(text||"");
  const labeled=raw.match(/(?:NOTA\s*FISCAL|NF|N[.º°]?\s*FISCAL)[\s:#-]*([0-9]{4,20})/i);
@@ -174,11 +201,44 @@ function detectCarrier(text){
  ];
  return carriers.find(([name,terms])=>terms.some(term=>t.includes(term)))?.[0]||"";
 }
+function extractPrintedRecipient(text){
+ const raw=String(text||"").replace(/\r/g,"");
+ const patterns=[
+  /(?:DESTINATARIO|DESTINATÁRIO|RECEBEDOR|NOME DO DESTINATARIO|NOME)\s*[:\-]?\s*([^\n]{4,90})/i,
+  /(?:SHIP TO|DELIVER TO)\s*[:\-]?\s*([^\n]{4,90})/i
+ ];
+ for(const pattern of patterns){
+  const m=raw.match(pattern);
+  if(m?.[1]){
+   const value=m[1].replace(/\s+/g," ").replace(/[|]+/g," ").trim();
+   if(value.length>=4&&!/CPF|CNPJ|ENDERECO|CEP|RUA|AVENIDA/i.test(value))return value;
+  }
+ }
+ return "";
+}
+function residentAliases(resident){
+ const aliases=Array.isArray(resident?.recipientAliases)?resident.recipientAliases:[];
+ return aliases.map(x=>String(x||"").trim()).filter(Boolean);
+}
+function nameMatchesResident(name,resident){
+ const target=normalizeOCRText(name);
+ if(!target||!resident)return 0;
+ const candidates=[resident.name,...residentAliases(resident)].filter(Boolean);
+ return Math.max(0,...candidates.map(candidate=>tokenSimilarity(target,candidate)));
+}
+function residentsAtUnit(residents,block,apt){
+ const b=normalizeOCRText(block),a=normalizeOCRText(apt);
+ if(!b||!a)return [];
+ return (residents||[]).filter(r=>normalizeOCRText(r.block)===b&&normalizeOCRText(r.apt)===a);
+}
 function extractUnitFromText(text){
  const t=normalizeOCRText(text);
  const blockMatch=t.match(/\b(?:BLOCO|BL|BLOCK)\s*[:#.-]?\s*([A-Z0-9]{1,6})\b/);
  const aptMatch=t.match(/\b(?:APTO|APT|APARTAMENTO|AP|UNIDADE|UNID)\s*[:#.-]?\s*([A-Z0-9]{1,8})\b/);
- return {block:blockMatch?.[1]||"",apt:aptMatch?.[1]||""};
+ if(blockMatch?.[1]&&aptMatch?.[1])return {block:blockMatch[1],apt:aptMatch[1],source:"printed-label",confidence:"medium"};
+ const compact=t.match(/(?:^|\s)(\d{1,2})\s*[-/]\s*(\d{3,4})(?:\s|$)/);
+ if(compact)return {block:compact[1],apt:compact[2],source:"numeric-candidate-review",confidence:"low"};
+ return {block:blockMatch?.[1]||"",apt:aptMatch?.[1]||"",source:"not-found",confidence:"none"};
 }
 function extractCorrespondenceType(text){
  const t=normalizeOCRText(text);
@@ -245,6 +305,54 @@ async function getOCRWorker(Tesseract){
  if(!ocrWorkerPromise){ocrWorkerPromise=Tesseract.createWorker("por+eng");}
  return await ocrWorkerPromise;
 }
+
+function cropOCRImage(image,region){
+ return new Promise((resolve,reject)=>{
+  const img=new Image(); img.onload=()=>{
+   const c=document.createElement("canvas");
+   const sx=Math.round(img.width*region.x), sy=Math.round(img.height*region.y);
+   const sw=Math.max(1,Math.round(img.width*region.w)), sh=Math.max(1,Math.round(img.height*region.h));
+   c.width=sw*2; c.height=sh*2;
+   const ctx=c.getContext("2d"); ctx.imageSmoothingEnabled=true; ctx.drawImage(img,sx,sy,sw,sh,0,0,c.width,c.height);
+   resolve(c.toDataURL("image/jpeg",0.92));
+  }; img.onerror=reject; img.src=image;
+ });
+}
+function extractHandwrittenUnitCandidate(text){
+ const raw=String(text||"").toUpperCase();
+ const explicit=raw.match(/(?:BL(?:OCO)?|BLOCK)\s*[:#.\- ]?\s*(\d{1,2})[\s\S]{0,24}?(?:AP(?:TO)?|APT|UNID(?:ADE)?)\s*[:#.\- ]?\s*(\d{3,4})/i);
+ if(explicit)return {block:explicit[1],apt:explicit[2],pattern:"explicit-label"};
+ const compact=raw.match(/(?:^|[^A-Z0-9])(\d{1,2})\s*[-/]\s*(\d{3,4})(?:[^A-Z0-9]|$)/);
+ if(compact)return {block:compact[1],apt:compact[2],pattern:"block-apartment"};
+ return null;
+}
+async function recognizeHandwrittenUnit(Tesseract,image){
+ const worker=await getOCRWorker(Tesseract);
+ const regions=[
+  {name:"imagem-completa",x:0,y:0,w:1,h:1},
+  {name:"quadrante-superior-esquerdo",x:0,y:0,w:.58,h:.58},
+  {name:"quadrante-superior-direito",x:.42,y:0,w:.58,h:.58},
+  {name:"quadrante-inferior-esquerdo",x:0,y:.42,w:.58,h:.58},
+  {name:"quadrante-inferior-direito",x:.42,y:.42,w:.58,h:.58}
+ ];
+ const candidates=[];
+ for(const region of regions){
+  try{
+   const cropped=await cropOCRImage(image,region);
+   const prepared=await preprocessOCRImage(cropped,"threshold");
+   await worker.setParameters({tessedit_pageseg_mode:"11",preserve_interword_spaces:"1"});
+   const result=await worker.recognize(prepared);
+   const text=String(result?.data?.text||"").trim();
+   const unit=extractHandwrittenUnitCandidate(text);
+   if(unit)candidates.push({...unit,region:region.name,ocrText:text,confidence:Number(result?.data?.confidence||0)/100});
+  }catch{}
+ }
+ const unique=[];
+ for(const c of candidates){
+  if(!unique.some(x=>x.block===c.block&&x.apt===c.apt))unique.push(c);
+ }
+ return unique.slice(0,5);
+}
 async function recognizeBestOCR(Tesseract,image){
  const worker=await getOCRWorker(Tesseract);
  const variants=[];
@@ -263,16 +371,22 @@ async function recognizeBestOCR(Tesseract,image){
  return variants.sort((a,b)=>b.score-a.score)[0]||{text:"",confidence:0,mode:"ocr-local"};
 }
 async function analyzeLabelWithAI(image){
+ let remoteResult=null;
  if(AI_LABEL_ENDPOINT){
-  const res=await fetch(AI_LABEL_ENDPOINT,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({image})});
+  const res=await fetch(AI_LABEL_ENDPOINT,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({image,includeHandwritingReview:true})});
   if(!res.ok)throw new Error("AI_LABEL_REQUEST_FAILED");
-  return await res.json();
+  remoteResult=await res.json();
  }
  const Tesseract=await loadTesseract();
- const best=await recognizeBestOCR(Tesseract,image);
- const text=best.text||"";
+ const best=remoteResult?null:await recognizeBestOCR(Tesseract,image);
+ const text=String(remoteResult?.ocrText||best?.text||"");
  const unit=extractUnitFromText(text);
- return {tracking:extractTracking(text),invoice:extractInvoice(text),carrier:detectCarrier(text),recipientName:"",block:unit.block,apt:unit.apt,ocrText:text,confidence:best.confidence,mode:best.mode};
+ const handwrittenCandidates=await recognizeHandwrittenUnit(Tesseract,image);
+ const barcodeScan=await detectBarcodesFromImage(image);
+ const ocrTracking=remoteResult?.tracking||extractTracking(text);
+ const barcodeTracking=barcodeTrackingCandidate(barcodeScan.values);
+ const trackingConflict=!!(ocrTracking&&barcodeTracking&&String(ocrTracking).toUpperCase()!==barcodeTracking);
+ return {...(remoteResult||{}),tracking:ocrTracking||barcodeTracking,ocrTracking:ocrTracking||"",barcodeTracking:barcodeTracking||"",trackingConflict,barcodeValues:barcodeScan.values||[],barcodeSupported:barcodeScan.supported,barcodeMessage:barcodeScan.message,invoice:remoteResult?.invoice||extractInvoice(text),carrier:remoteResult?.carrier||detectCarrier(text),recipientName:remoteResult?.recipientName||"",block:remoteResult?.block||unit.block,apt:remoteResult?.apt||unit.apt,printedUnit:remoteResult?.printedUnit||{block:unit.block,apt:unit.apt},handwrittenUnitCandidates:[...(remoteResult?.handwrittenUnitCandidates||[]),...handwrittenCandidates].filter((c,i,a)=>a.findIndex(x=>String(x.block)===String(c.block)&&String(x.apt)===String(c.apt))===i),ocrText:text,confidence:remoteResult?.confidence??best?.confidence??0,mode:remoteResult?.mode||best?.mode||"remote-ai+local-handwriting-review"};
 }
 // WhatsApp gratuito: abre uma conversa com texto preenchido; o usuário confirma o envio.
 function phoneForWhatsApp(phone){
@@ -434,12 +548,17 @@ function AppContent({user,onLogout}){
    const result=await analyzeLabelWithAI(order.photo);
    const rawText=String(result?.ocrText||"");
    const unit=extractUnitFromText(rawText);
-   const match=findResidentFromLabel(data.residents,rawText);
-   const matched=match?.resident||null;
-   const resolvedBlock=result?.block||unit.block||matched?.block||"";
-   const resolvedApt=result?.apt||unit.apt||matched?.apt||"";
-   const enriched={...(result||{}),block:resolvedBlock,apt:resolvedApt,invoice:result?.invoice||extractInvoice(rawText)||"",recipientName:result?.recipientName||matched?.name||"",matchedResidentId:matched?.id||"",matchScore:match?.score||0,matchedResidentName:matched?.name||""};
-   setData(d=>({...d,orders:d.orders.map(x=>x.id===order.id?{...x,aiLabel:enriched,identificationStatus:"ready",tracking:enriched.tracking||x.tracking||"",invoice:enriched.invoice||x.invoice||"",courier:enriched.carrier||x.courier||"",residentId:matched?.id||x.residentId||"",residentName:matched?.name||x.residentName||"",address:matched?`${matched.block||""} / ${matched.apt||""}`:x.address||""}:x)}));
+   const printedName=result?.recipientName||extractPrintedRecipient(rawText)||"";
+   const block=String(result?.block||unit.block||"").trim();
+   const apt=String(result?.apt||unit.apt||"").trim();
+   const unitResidents=residentsAtUnit(data.residents,block,apt);
+   const nameRanked=data.residents.map(r=>({resident:r,score:nameMatchesResident(printedName,r)})).sort((a,b)=>b.score-a.score);
+   const unitResident=unitResidents.length===1?unitResidents[0]:null;
+   const nameResident=nameRanked[0]?.score>=0.72?nameRanked[0].resident:null;
+   const selectedResident=unitResident||(nameResident&&(!block&&!apt)?nameResident:null);
+   const nameConflict=!!(unitResident&&printedName&&nameMatchesResident(printedName,unitResident)<0.72);
+   const enriched={...(result||{}),block,apt,recipientName:printedName,unitResidentIds:unitResidents.map(r=>r.id),unitResidentNames:unitResidents.map(r=>r.name),unitResidentId:unitResident?.id||"",unitResidentName:unitResident?.name||"",nameMatchedResidentId:nameResident?.id||"",nameMatchedResidentName:nameResident?.name||"",nameMatchScore:nameRanked[0]?.score||0,nameConflict,reviewRequired:!block||!apt||unitResidents.length!==1||nameConflict,invoice:result?.invoice||extractInvoice(rawText)||""};
+   setData(d=>({...d,orders:d.orders.map(x=>x.id===order.id?{...x,aiLabel:enriched,identificationStatus:"ready",tracking:enriched.tracking||x.tracking||"",invoice:enriched.invoice||x.invoice||"",courier:enriched.carrier||x.courier||"",residentId:selectedResident?.id||"",residentName:selectedResident?.name||"",address:selectedResident?`${selectedResident.block||""} / ${selectedResident.apt||""}`:x.address||""}:x)}));
   }catch(e){
    setData(d=>({...d,orders:d.orders.map(x=>x.id===order.id?{...x,identificationStatus:"error"}:x)}));
   }
@@ -474,11 +593,16 @@ function AppContent({user,onLogout}){
   const resident=data.residents.find(r=>r.id===residentId);
   if(!resident){notify("Selecione um morador antes de confirmar.");return;}
   const ai=order.aiLabel||{};
-  const updated={...order,residentId,residentName:resident.name,address:`${resident.block||""} / ${resident.apt||""}`,tracking:manualFields.tracking||ai.tracking||order.tracking||"",invoice:manualFields.invoice||ai.invoice||order.invoice||"",courier:ai.carrier||order.courier||"",identificationStatus:"identified",identifiedAt:new Date().toISOString()};
-  setData(d=>({...d,orders:d.orders.map(x=>x.id===order.id?updated:x)}));
+  const reviewedBlock=String(manualFields.block||ai.block||resident.block||"").trim();
+  const reviewedApt=String(manualFields.apt||ai.apt||resident.apt||"").trim();
+  if((reviewedBlock&&normalizeOCRText(reviewedBlock)!==normalizeOCRText(resident.block))||(reviewedApt&&normalizeOCRText(reviewedApt)!==normalizeOCRText(resident.apt))){notify("A unidade conferida não corresponde ao morador selecionado. Revise bloco e apartamento.");return;}
+  const mismatch=!!(manualFields.printedRecipient&&nameMatchesResident(manualFields.printedRecipient,resident)<.72);
+  if(mismatch&&!manualFields.nameConfirmed){notify("É necessário confirmar com o morador se ele aguarda a encomenda em nome de outra pessoa.");return;}
+  const updated={...order,residentId,residentName:resident.name,address:`${resident.block||""} / ${resident.apt||""}`,tracking:manualFields.tracking||ai.tracking||order.tracking||"",invoice:manualFields.invoice||ai.invoice||order.invoice||"",courier:ai.carrier||order.courier||"",identificationStatus:"identified",identifiedAt:new Date().toISOString(),visionReview:{printedRecipient:manualFields.printedRecipient||"",reviewedBlock,reviewedApt,handwrittenCandidate:manualFields.handwrittenChoice||"",nameMismatchConfirmed:mismatch&&!!manualFields.nameConfirmed,reviewedAt:new Date().toISOString()}};
+  setData(d=>({...d,residents:manualFields.saveAlias&&mismatch?d.residents.map(r=>r.id===residentId?{...r,recipientAliases:Array.from(new Set([...residentAliases(r),manualFields.printedRecipient.trim()]))}:r):d.residents,orders:d.orders.map(x=>x.id===order.id?updated:x)}));
   setIdentifyingOrder(null);
   setTab("orders");
-  notify("Encomenda identificada e registrada. Agora você pode avisar o morador.");
+  notify("Identificação confirmada pelo operador. O aviso ao morador continua dependendo de ação manual.");
  }
  async function importResidentsFile(file){
  try{
@@ -745,13 +869,37 @@ function PendingIdentification({data,onOpen,onAnalyze}){
 }
 
 function IdentifyOrderModal({order,data,onClose,onConfirm}){
- const [selected,setSelected]=useState(order.residentId||order.aiLabel?.matchedResidentId||"");
- const [tracking,setTracking]=useState(order.aiLabel?.tracking||order.tracking||"");
- const [invoice,setInvoice]=useState(order.aiLabel?.invoice||order.invoice||"");
  const ai=order.aiLabel||{};
- const ranked=data.residents.map(r=>({r,score:scoreResidentAgainstLabel(r,ai.ocrText||ai.recipientName||order.residentName||"")})).sort((a,b)=>b.score-a.score).slice(0,5);
+ const [block,setBlock]=useState(ai.block||"");
+ const [apt,setApt]=useState(ai.apt||"");
+ const unitPeople=residentsAtUnit(data.residents,block,apt);
+ const initialResident=ai.unitResidentId||order.residentId||"";
+ const [selected,setSelected]=useState(initialResident);
+ const [tracking,setTracking]=useState(ai.tracking||order.tracking||"");
+ const [invoice,setInvoice]=useState(ai.invoice||order.invoice||"");
+ const [handwrittenChoice,setHandwrittenChoice]=useState("");
+ const [residentConfirmed,setResidentConfirmed]=useState(false);
+ const [saveAlias,setSaveAlias]=useState(false);
+ const unitCandidates=unitPeople.length?unitPeople:data.residents.filter(r=>!block&&!apt&&nameMatchesResident(ai.recipientName,r)>=.45);
+ const ranked=[...unitCandidates].sort((a,b)=>nameMatchesResident(ai.recipientName,b)-nameMatchesResident(ai.recipientName,a));
  const current=data.residents.find(r=>r.id===selected);
- return <Modal title="Identificar encomenda" onClose={onClose}><div className="form">{order.photo&&<img className="identify-photo" src={order.photo} alt="Etiqueta" title="Toque para ampliar" onClick={()=>window.open(order.photo,"_blank")} style={{cursor:"zoom-in"}}/>}<div className="ai-label-result"><b>Leitura da etiqueta</b><small>Destinatário: <strong>{ai.matchedResidentName||ai.recipientName||"Não identificado"}</strong></small><small>Bloco: <strong>{ai.block||"Não identificado"}</strong></small><small>Apartamento: <strong>{ai.apt||"Não identificado"}</strong></small><small>Rastreio: <strong>{tracking||"Não identificado"}</strong></small><small>Nota fiscal: <strong>{invoice||"Não identificada"}</strong></small><small>Transportadora: <strong>{ai.carrier||order.courier||"Não identificada"}</strong></small></div><label>Código de rastreio<input value={tracking} onChange={e=>setTracking(e.target.value)} placeholder="Código de rastreio"/></label><label>Nota fiscal<input value={invoice} onChange={e=>setInvoice(e.target.value)} placeholder="Número da nota fiscal"/></label><label>Escolha o morador<select value={selected} onChange={e=>setSelected(e.target.value)}><option value="">Selecione...</option>{ranked.map(({r,score})=><option key={r.id} value={r.id}>{r.block}/{r.apt} · {r.name} — {Math.round(score*100)}%</option>)}</select></label>{current&&<div className="ai-confirm">✓ {current.name} — {displayUnit(current.block,current.apt)}</div>}<button className="primary wide" disabled={!selected} onClick={()=>onConfirm(order,selected,{tracking,invoice})}>Confirmar identificação</button></div></Modal>
+ const mismatch=!!(current&&ai.recipientName&&nameMatchesResident(ai.recipientName,current)<.72);
+ return <Modal title="Conferir destinatário da encomenda" onClose={onClose}><div className="form">
+ {order.photo&&<img className="identify-photo" src={order.photo} alt="Etiqueta da encomenda" title="Toque para ampliar" onClick={()=>window.open(order.photo,"_blank")} style={{cursor:"zoom-in"}}/>}
+ <div className="ai-label-result"><b>Dados identificados</b><small>Nome impresso na etiqueta: <strong>{ai.recipientName||"Não identificado"}</strong></small><small>Unidade sugerida: <strong>{block||"?"} / {apt||"?"}</strong></small><small>Transportadora: <strong>{ai.carrier||order.courier||"Não identificada"}</strong></small><small>Rastreio: <strong>{tracking||"Não identificado"}</strong></small><small>Nota fiscal: <strong>{invoice||"Não identificada"}</strong></small></div>
+ <div className="ai-label-result"><b>Leitura de QR Code e código de barras</b><small>{ai.barcodeMessage||"Leitura complementar não executada nesta análise."}</small>{(ai.barcodeValues||[]).map((item,i)=><div className="barcode-candidate" key={`${item.format}-${i}`}><small><strong>{item.format}</strong> · {item.value}</small>{item.value===ai.barcodeTracking&&<button type="button" className="secondary small" onClick={()=>setTracking(item.value)}>Usar como rastreio</button>}</div>)}{ai.trackingConflict&&<div className="notice warning">O código lido no código de barras é diferente do rastreio encontrado pelo OCR. Confira a foto e escolha manualmente qual informação está correta. OCR: {ai.ocrTracking} · Código: {ai.barcodeTracking}</div>}</div>
+ {(ai.handwrittenUnitCandidates||[]).length>0&&<div className="ai-label-result"><b>Possíveis anotações manuscritas</b><small>Confira a fotografia antes de escolher. O OCR não garante que o texto seja manuscrito.</small>{ai.handwrittenUnitCandidates.map((c,i)=><label key={`${c.block}-${c.apt}-${i}`} className="radio-row"><input type="radio" name="handwrittenUnit" checked={handwrittenChoice===`${c.block}|${c.apt}`} onChange={()=>{setHandwrittenChoice(`${c.block}|${c.apt}`);setBlock(c.block);setApt(c.apt);setSelected("");setResidentConfirmed(false);}}/><span><strong>{c.block}-{c.apt}</strong> · {c.region}</span></label>)}</div>}
+ <label>Bloco anotado na encomenda<input value={block} onChange={e=>{setBlock(e.target.value);setSelected("");setResidentConfirmed(false);}} placeholder="Ex.: 11"/></label>
+ <label>Apartamento anotado na encomenda<input value={apt} onChange={e=>{setApt(e.target.value);setSelected("");setResidentConfirmed(false);}} placeholder="Ex.: 304"/></label>
+ <label>Código de rastreio<input value={tracking} onChange={e=>setTracking(e.target.value)} placeholder="Código de rastreio"/></label>
+ <label>Nota fiscal<input value={invoice} onChange={e=>setInvoice(e.target.value)} placeholder="Número da nota fiscal"/></label>
+ <label>Moradores cadastrados nesta unidade<select value={selected} onChange={e=>{setSelected(e.target.value);setResidentConfirmed(false);setSaveAlias(false);}}><option value="">Selecione o morador...</option>{ranked.map(r=><option key={r.id} value={r.id}>{r.name} · {displayUnit(r.block,r.apt)}</option>)}</select></label>
+ {block&&apt&&unitPeople.length===0&&<div className="notice warning">Não há morador cadastrado nesta unidade. Confira a anotação ou corrija o cadastro antes de confirmar.</div>}
+ {unitPeople.length>1&&<div className="notice warning">Há mais de um morador cadastrado nesta unidade. Escolha quem receberá a encomenda.</div>}
+ {mismatch&&<div className="notice warning"><strong>Nome diferente do cadastro.</strong><p>O nome impresso é “{ai.recipientName}”, mas a unidade pertence a “{current?.name}”. Isso pode acontecer quando a encomenda está em nome de um familiar ou outra pessoa.</p><label className="check-row"><input type="checkbox" checked={residentConfirmed} onChange={e=>setResidentConfirmed(e.target.checked)}/> Confirmei diretamente com o morador que ele está aguardando esta encomenda.</label>{residentConfirmed&&<label className="check-row"><input type="checkbox" checked={saveAlias} onChange={e=>setSaveAlias(e.target.checked)}/> Salvar “{ai.recipientName}” como nome alternativo autorizado desta unidade para futuras conferências.</label>}</div>}
+ {current&&<div className="ai-confirm">✓ Morador selecionado: {current.name} — {displayUnit(current.block,current.apt)}</div>}
+ <button className="primary wide" disabled={!selected||(mismatch&&!residentConfirmed)} onClick={()=>onConfirm(order,selected,{tracking,invoice,block,apt,handwrittenChoice,nameConfirmed:residentConfirmed,saveAlias,printedRecipient:ai.recipientName||""})}>Confirmar identificação</button>
+ </div></Modal>
 }
 
 function EditNotification({order,resident,initialMessage,onClose,onSave}){

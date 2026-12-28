@@ -674,3 +674,15 @@ nav button.active{
 .door-notification-empty{padding:28px 10px;text-align:center;color:#c6bba8;font-size:13px}
 .door-notification-panel>footer{padding:10px 14px;border-top:1px solid #4b3d2a;color:#a99c89;font-size:10px}
 @media(max-width:600px){.door-notification-hub{right:12px;bottom:151px}.door-notification-panel{bottom:54px}}
+
+
+/* The Door Vision: revisão de destinatário e unidade */
+.notice.warning{border:1px solid #d69e2e;background:rgba(214,158,46,.10);padding:12px;border-radius:10px}
+.notice.warning p{margin:6px 0}
+.check-row{display:flex;align-items:flex-start;gap:9px;margin-top:10px;font-size:.92rem;line-height:1.4}
+.check-row input{margin-top:3px;flex-shrink:0}
+
+/* Leitura complementar de QR Codes e códigos de barras */
+.barcode-candidate{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--border,#e5e7eb)}
+.barcode-candidate small{overflow-wrap:anywhere;min-width:0}
+.barcode-candidate .small{padding:6px 10px;font-size:12px}
